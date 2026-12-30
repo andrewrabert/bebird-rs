@@ -1,0 +1,94 @@
+//! `bebird-rs`: Clean-room Rust/egui wireless camera client for Bebird otoscope/endoscope
+//! devices (both BlackBee/ML and BebirdTube/HF protocol families), targeting Android and desktop.
+
+#[cfg(target_os = "android")]
+pub mod android;
+pub mod app;
+pub mod error;
+pub mod media;
+pub mod protocol;
+pub mod session;
+
+pub use app::BebirdApp;
+pub use error::{Error, Result};
+
+use std::path::PathBuf;
+
+/// Launches the desktop `eframe` window.
+#[cfg(not(target_os = "android"))]
+pub fn run_desktop() -> eframe::Result {
+    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .try_init();
+
+    let gallery_dir = default_desktop_gallery_dir();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Bebird")
+            .with_app_id("bebird-rs")
+            .with_inner_size([440.0, 820.0])
+            .with_min_inner_size([340.0, 560.0]),
+        ..eframe::NativeOptions::default()
+    };
+
+    eframe::run_native(
+        "Bebird",
+        options,
+        Box::new(move |cc| Ok(Box::new(BebirdApp::new(cc, gallery_dir)))),
+    )
+}
+
+#[cfg(not(target_os = "android"))]
+fn default_desktop_gallery_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("Pictures")
+        .join("bebird-rs")
+}
+
+/// Android `NativeActivity` entry point invoked by `cargo-apk` / `android-activity`.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+extern "Rust" fn android_main(app: winit::platform::android::activity::AndroidApp) {
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("bebird-rs"),
+    );
+
+    let gallery_dir = app
+        .external_data_path()
+        .or_else(|| app.internal_data_path())
+        .unwrap_or_else(|| PathBuf::from("/data/local/tmp"))
+        .join("captures");
+
+    let platform = android::AndroidPlatform::new(app.clone());
+
+    // Some Android Vulkan drivers abort on debug shader metadata emitted in debug builds;
+    // strip `InstanceFlags::DEBUG` just as in synthrs.
+    let mut graphics = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    graphics
+        .instance_descriptor
+        .flags
+        .remove(eframe::wgpu::InstanceFlags::DEBUG);
+
+    let options = eframe::NativeOptions {
+        android_app: Some(app),
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(graphics),
+            ..eframe::egui_wgpu::WgpuConfiguration::default()
+        },
+        ..eframe::NativeOptions::default()
+    };
+
+    if let Err(err) = eframe::run_native(
+        "Bebird",
+        options,
+        Box::new(move |cc| Ok(Box::new(BebirdApp::new(cc, gallery_dir, Some(platform))))),
+    ) {
+        log::error!("eframe exited on Android: {err}");
+    }
+    // Winit only allows creating one EventLoop per process. Exit cleanly when the
+    // NativeActivity finishes so reopening the app starts a fresh process instead of
+    // panicking with `WinitEventLoop(RecreationAttempt)`.
+    std::process::exit(0);
+}

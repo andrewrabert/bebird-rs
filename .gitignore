@@ -1,0 +1,4 @@
+/target/
+*.xapk
+*.apk
+.env
