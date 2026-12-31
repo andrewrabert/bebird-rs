@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 360">
+  <defs>
+    <!-- Cool slate-navy adaptive background (108dp full bleed) -->
+    <linearGradient id="bg" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#253240"/>
+      <stop offset=".55" stop-color="#2e3f50"/>
+      <stop offset="1" stop-color="#395063"/>
+    </linearGradient>
+
+    <!-- Subtle cyan ambient glow aligned with the adaptive foreground tip -->
+    <radialGradient id="ambientGlow" cx="236" cy="124" r="160" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7fe7f5" stop-opacity=".26"/>
+      <stop offset=".48" stop-color="#4ea8bd" stop-opacity=".09"/>
+      <stop offset="1" stop-color="#4ea8bd" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="360" height="360" fill="url(#bg)"/>
+  <rect width="360" height="360" fill="url(#ambientGlow)"/>
+</svg>

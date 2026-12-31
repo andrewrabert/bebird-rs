@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 360">
+  <defs>
+    <clipPath id="frame">
+      <rect width="360" height="360"/>
+    </clipPath>
+
+    <!-- Focused otoscope beam cone starting at the longer slender tip (y = -96) -->
+    <clipPath id="beamClip">
+      <path d="M-15.5 -96 L-72 -290 H72 L15.5 -96Z"/>
+    </clipPath>
+
+    <!-- Cool slate-navy backdrop with subtle upper-right lighting -->
+    <linearGradient id="bg" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#253240"/>
+      <stop offset=".55" stop-color="#2e3f50"/>
+      <stop offset="1" stop-color="#395063"/>
+    </linearGradient>
+
+    <!-- Ambient cyan glow cast onto the backdrop near the tip -->
+    <radialGradient id="ambientGlow" cx="262" cy="98" r="175" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7fe7f5" stop-opacity=".26"/>
+      <stop offset=".45" stop-color="#4ea8bd" stop-opacity=".09"/>
+      <stop offset="1" stop-color="#4ea8bd" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Smooth volumetric light cone (tighter spread, soft falloff) -->
+    <linearGradient id="beamLinear" gradientUnits="userSpaceOnUse" x1="0" y1="-96" x2="0" y2="-285">
+      <stop offset="0" stop-color="#b8f4fb" stop-opacity=".64"/>
+      <stop offset=".38" stop-color="#7fd6e4" stop-opacity=".26"/>
+      <stop offset=".76" stop-color="#5bb4c7" stop-opacity=".06"/>
+      <stop offset="1" stop-color="#5bb4c7" stop-opacity="0"/>
+    </linearGradient>
+
+    <radialGradient id="beamCore" cx="0" cy="-96" r="135" fx="0" fy="-96" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#e8fdff" stop-opacity=".70"/>
+      <stop offset=".30" stop-color="#9feaf4" stop-opacity=".32"/>
+      <stop offset=".70" stop-color="#6cc7d8" stop-opacity=".06"/>
+      <stop offset="1" stop-color="#6cc7d8" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Soft feathered cast shadow along the lower-right side of the wand -->
+    <linearGradient id="neckShadow" gradientUnits="userSpaceOnUse" x1="15" y1="0" x2="30" y2="0">
+      <stop offset="0" stop-color="#090e14" stop-opacity=".30"/>
+      <stop offset=".55" stop-color="#090e14" stop-opacity=".10"/>
+      <stop offset="1" stop-color="#090e14" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="handleShadow" gradientUnits="userSpaceOnUse" x1="33" y1="0" x2="51" y2="0">
+      <stop offset="0" stop-color="#090e14" stop-opacity=".32"/>
+      <stop offset=".55" stop-color="#090e14" stop-opacity=".10"/>
+      <stop offset="1" stop-color="#090e14" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Darker, desaturated charcoal-slate anodized handle -->
+    <linearGradient id="body" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#444d56"/>
+      <stop offset=".16" stop-color="#373f47"/>
+      <stop offset=".46" stop-color="#2a3037"/>
+      <stop offset=".82" stop-color="#1d2228"/>
+      <stop offset="1" stop-color="#2c3239"/>
+    </linearGradient>
+
+    <!-- Brushed metallic silver neck -->
+    <linearGradient id="metal" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7f919b"/>
+      <stop offset=".18" stop-color="#c6d3d9"/>
+      <stop offset=".36" stop-color="#f2f7f9"/>
+      <stop offset=".54" stop-color="#bfc8cd"/>
+      <stop offset=".82" stop-color="#83929a"/>
+      <stop offset="1" stop-color="#b4c4cb"/>
+    </linearGradient>
+
+    <!-- Cyan-tinted metallic collar / bezel rim -->
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7faab5"/>
+      <stop offset=".4" stop-color="#dff6f9"/>
+      <stop offset=".7" stop-color="#9cc6d1"/>
+      <stop offset="1" stop-color="#729aa6"/>
+    </linearGradient>
+
+    <!-- Luminous outer LED ring around the camera lens -->
+    <radialGradient id="ledRing" cx=".5" cy=".5" r=".55">
+      <stop offset="0" stop-color="#a8edf7"/>
+      <stop offset=".55" stop-color="#eefeff"/>
+      <stop offset=".82" stop-color="#c6f5fb"/>
+      <stop offset="1" stop-color="#7acbd9"/>
+    </radialGradient>
+
+    <!-- Dark optical camera lens recessed inside the LED ring -->
+    <radialGradient id="lensCore" cx=".5" cy=".5" r=".55">
+      <stop offset="0" stop-color="#131e2a"/>
+      <stop offset=".7" stop-color="#0b121a"/>
+      <stop offset="1" stop-color="#070b11"/>
+    </radialGradient>
+  </defs>
+
+  <g clip-path="url(#frame)">
+    <!-- Backdrop -->
+    <rect width="360" height="360" fill="url(#bg)"/>
+    <rect width="360" height="360" fill="url(#ambientGlow)"/>
+
+    <!-- Wand centered on main diagonal -->
+    <g transform="translate(180 180) rotate(45)">
+      <!-- Focused volumetric LED light beam -->
+      <g clip-path="url(#beamClip)">
+        <rect x="-80" y="-290" width="160" height="196" fill="url(#beamLinear)"/>
+        <rect x="-80" y="-290" width="160" height="196" fill="url(#beamCore)"/>
+      </g>
+
+      <!-- Soft feathered shadow along the lower-right edge of the wand -->
+      <path d="M15.5 -94 C23 -93 30 -87 30 -76 V16 C30 30 35 39 41 48 L34 72 H15.5Z" fill="url(#neckShadow)"/>
+      <path d="M33 72 C33 50 41 44 51 62 V290 H33Z" fill="url(#handleShadow)"/>
+
+      <!-- Dark charcoal handle -->
+      <path d="M-34 72 H34 V290 H-34Z" fill="url(#body)"/>
+      <!-- Longitudinal specular highlight on handle -->
+      <path d="M-27 76 H-18.5 V290 H-27Z" fill="#a8b4be" opacity=".20"/>
+      <!-- Subtle shadow immediately below collar -->
+      <path d="M-34 72 H34 V79 H-34Z" fill="#0e1217" opacity=".36"/>
+
+      <!-- Longer, sleeker brushed-metal tapered probe neck -->
+      <path d="M-34 72 C-34 46 -15.5 38 -15.5 14 V-96 H15.5 V14 C15.5 38 34 46 34 72Z" fill="url(#metal)"/>
+      <!-- Collar rim band -->
+      <path d="M-34 68 H34 V73.5 H-34Z" fill="url(#rim)"/>
+
+      <!-- Tip bezel, luminous LED ring, and dark central camera lens -->
+      <ellipse cy="-96" rx="15.5" ry="6.2" fill="url(#rim)"/>
+      <ellipse cy="-96.4" rx="13.2" ry="4.8" fill="url(#ledRing)"/>
+      <ellipse cy="-96.4" rx="7.6" ry="2.7" fill="url(#lensCore)" stroke="#4d7e8d" stroke-width=".6" opacity=".95"/>
+
+      <!-- Power button ring + glowing cyan status dot -->
+      <circle cy="112" r="14" fill="#14181e" fill-opacity=".46" stroke="#8d9aa6" stroke-width="2.6" opacity=".92"/>
+      <circle cy="112" r="3.1" fill="#8ee6f2" opacity=".9"/>
+    </g>
+  </g>
+</svg>

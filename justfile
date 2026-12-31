@@ -18,6 +18,17 @@ android-setup:
     cargo install cargo-apk
     rustup target add aarch64-linux-android
 
+# Regenerate Android adaptive & legacy launcher icons from assets/icon*.svg
+android-icons:
+    rsvg-convert -w 432 -h 432 assets/icon-adaptive-bg.svg   -o android/res/drawable-xxxhdpi/ic_launcher_background.png
+    rsvg-convert -w 432 -h 432 assets/icon-adaptive-fg.svg   -o android/res/drawable-xxxhdpi/ic_launcher_foreground.png
+    rsvg-convert -w 432 -h 432 assets/icon-adaptive-mono.svg -o android/res/drawable-xxxhdpi/ic_launcher_monochrome.png
+    rsvg-convert -w 48  -h 48  assets/icon.svg -o android/res/mipmap-mdpi/ic_launcher.png
+    rsvg-convert -w 72  -h 72  assets/icon.svg -o android/res/mipmap-hdpi/ic_launcher.png
+    rsvg-convert -w 96  -h 96  assets/icon.svg -o android/res/mipmap-xhdpi/ic_launcher.png
+    rsvg-convert -w 144 -h 144 assets/icon.svg -o android/res/mipmap-xxhdpi/ic_launcher.png
+    rsvg-convert -w 192 -h 192 assets/icon.svg -o android/res/mipmap-xxxhdpi/ic_launcher.png
+
 # Build the Android debug APK
 android-build:
     cargo apk build --lib

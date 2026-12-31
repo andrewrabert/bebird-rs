@@ -51,6 +51,7 @@ too_many_lines = "allow"
 [package.metadata.android]
 package = "io.github.andrewrabert.bebird"
 build_targets = ["aarch64-linux-android"]
+resources = "android/res"
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
@@ -88,6 +89,7 @@ target_sdk_version = 35
 
 [package.metadata.android.application]
 label = "Bebird"
+icon = "@mipmap/ic_launcher"
 
 [package.metadata.android.application.activity]
 config_changes = "orientation|screenSize|screenLayout|smallestScreenSize|density|keyboard|keyboardHidden|navigation|uiMode"

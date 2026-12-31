@@ -1,4 +1,8 @@
-# bebird-rs
+<p align="center">
+  <img src="assets/icon.svg" width="128" height="128" alt="bebird-rs icon" />
+</p>
+
+<h1 align="center">bebird-rs</h1>
 
 Clean-room Rust / [`egui`](https://github.com/emilk/egui) (`eframe` + `wgpu`) wireless camera client for **Bebird** otoscopes and endoscopes, targeting **Android** and **desktop** (Linux / macOS / Windows).
 
@@ -74,7 +78,10 @@ just lint         # cargo fmt --check && cargo clippy --all-targets -- -D warnin
 ```text
 ├── PROTOCOL.md                   # Wire protocol & 38-model specification
 ├── APP_INTERACTION.md            # Reference app lifecycle & timeout reference
-├── android/BebirdWifiHelper.java # Android 10+ WifiNetworkSpecifier + keep-screen-on helper
+├── assets/                       # App icon & Android adaptive icon source SVGs
+├── android/
+│   ├── BebirdWifiHelper.java     # Android 10+ WifiNetworkSpecifier + keep-screen-on helper
+│   └── res/                      # Android adaptive icon XML, layers & legacy mipmaps
 ├── build.rs                      # Compiles BebirdWifiHelper.java -> embedded DEX via d8
 ├── justfile                      # Desktop & Android build/install/test recipes
 └── src/

@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 360">
+  <defs>
+    <clipPath id="frame">
+      <rect width="360" height="360"/>
+    </clipPath>
+
+    <!-- Focused otoscope beam cone positioned inside Android's 66dp/72dp adaptive safe zone -->
+    <clipPath id="beamClip">
+      <path d="M-11.5 -58 L-64 -240 H64 L11.5 -58Z"/>
+    </clipPath>
+
+    <linearGradient id="beamLinear" gradientUnits="userSpaceOnUse" x1="0" y1="-58" x2="0" y2="-225">
+      <stop offset="0" stop-color="#b8f4fb" stop-opacity=".68"/>
+      <stop offset=".36" stop-color="#7fd6e4" stop-opacity=".28"/>
+      <stop offset=".74" stop-color="#5bb4c7" stop-opacity=".07"/>
+      <stop offset="1" stop-color="#5bb4c7" stop-opacity="0"/>
+    </linearGradient>
+
+    <radialGradient id="beamCore" cx="0" cy="-58" r="118" fx="0" fy="-58" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#e8fdff" stop-opacity=".72"/>
+      <stop offset=".32" stop-color="#9feaf4" stop-opacity=".32"/>
+      <stop offset=".72" stop-color="#6cc7d8" stop-opacity=".06"/>
+      <stop offset="1" stop-color="#6cc7d8" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="neckShadow" gradientUnits="userSpaceOnUse" x1="11.5" y1="0" x2="24" y2="0">
+      <stop offset="0" stop-color="#090e14" stop-opacity=".30"/>
+      <stop offset=".55" stop-color="#090e14" stop-opacity=".10"/>
+      <stop offset="1" stop-color="#090e14" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="handleShadow" gradientUnits="userSpaceOnUse" x1="25" y1="0" x2="40" y2="0">
+      <stop offset="0" stop-color="#090e14" stop-opacity=".32"/>
+      <stop offset=".55" stop-color="#090e14" stop-opacity=".10"/>
+      <stop offset="1" stop-color="#090e14" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Darker, desaturated charcoal-slate anodized handle -->
+    <linearGradient id="body" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#444d56"/>
+      <stop offset=".16" stop-color="#373f47"/>
+      <stop offset=".46" stop-color="#2a3037"/>
+      <stop offset=".82" stop-color="#1d2228"/>
+      <stop offset="1" stop-color="#2c3239"/>
+    </linearGradient>
+
+    <!-- Brushed metallic silver neck -->
+    <linearGradient id="metal" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7f919b"/>
+      <stop offset=".18" stop-color="#c6d3d9"/>
+      <stop offset=".36" stop-color="#f2f7f9"/>
+      <stop offset=".54" stop-color="#bfc8cd"/>
+      <stop offset=".82" stop-color="#83929a"/>
+      <stop offset="1" stop-color="#b4c4cb"/>
+    </linearGradient>
+
+    <!-- Cyan-tinted metallic collar / bezel rim -->
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7faab5"/>
+      <stop offset=".4" stop-color="#dff6f9"/>
+      <stop offset=".7" stop-color="#9cc6d1"/>
+      <stop offset="1" stop-color="#729aa6"/>
+    </linearGradient>
+
+    <!-- Luminous outer LED ring around the camera lens -->
+    <radialGradient id="ledRing" cx=".5" cy=".5" r=".55">
+      <stop offset="0" stop-color="#a8edf7"/>
+      <stop offset=".55" stop-color="#eefeff"/>
+      <stop offset=".82" stop-color="#c6f5fb"/>
+      <stop offset="1" stop-color="#7acbd9"/>
+    </radialGradient>
+
+    <!-- Dark optical camera lens recessed inside the LED ring -->
+    <radialGradient id="lensCore" cx=".5" cy=".5" r=".55">
+      <stop offset="0" stop-color="#131e2a"/>
+      <stop offset=".7" stop-color="#0b121a"/>
+      <stop offset="1" stop-color="#070b11"/>
+    </radialGradient>
+  </defs>
+
+  <g clip-path="url(#frame)">
+    <!-- Wand scaled for Android's 108dp adaptive icon safe zone (button + collar + long probe + tip + beam inside 72dp circle; handle bleeds past edge for parallax) -->
+    <g transform="translate(180 180) rotate(45)">
+      <!-- Focused volumetric LED light beam -->
+      <g clip-path="url(#beamClip)">
+        <rect x="-70" y="-240" width="140" height="184" fill="url(#beamLinear)"/>
+        <rect x="-70" y="-240" width="140" height="184" fill="url(#beamCore)"/>
+      </g>
+
+      <!-- Soft feathered shadow along the lower-right edge -->
+      <path d="M11.5 -56 C18 -55 24 -50 24 -42 V18 C24 29 28 36 33 43 L26 54 H11.5Z" fill="url(#neckShadow)"/>
+      <path d="M25 54 C25 38 32 34 40 48 V290 H25Z" fill="url(#handleShadow)"/>
+
+      <!-- Dark charcoal handle (bleeds past 108dp bounds for smooth parallax) -->
+      <path d="M-26 54 H26 V290 H-26Z" fill="url(#body)"/>
+      <path d="M-20.5 57 H-14 V290 H-20.5Z" fill="#a8b4be" opacity=".20"/>
+      <path d="M-26 54 H26 V59.5 H-26Z" fill="#0e1217" opacity=".36"/>
+
+      <!-- Sleek brushed-metal tapered probe neck -->
+      <path d="M-26 54 C-26 34 -11.5 28 -11.5 10 V-58 H11.5 V10 C11.5 28 26 34 26 54Z" fill="url(#metal)"/>
+      <!-- Collar rim band -->
+      <path d="M-26 51 H26 V55.5 H-26Z" fill="url(#rim)"/>
+
+      <!-- Tip bezel, luminous LED ring, and clean dark camera lens -->
+      <ellipse cy="-58" rx="11.5" ry="4.7" fill="url(#rim)"/>
+      <ellipse cy="-58.3" rx="9.8" ry="3.6" fill="url(#ledRing)"/>
+      <ellipse cy="-58.3" rx="5.6" ry="2.0" fill="url(#lensCore)" stroke="#4d7e8d" stroke-width=".5" opacity=".95"/>
+
+      <!-- Power button ring + cyan status dot (comfortably inside 66dp safe zone) -->
+      <circle cy="82" r="10.5" fill="#14181e" fill-opacity=".46" stroke="#8d9aa6" stroke-width="2.1" opacity=".92"/>
+      <circle cy="82" r="2.4" fill="#8ee6f2" opacity=".9"/>
+    </g>
+  </g>
+</svg>
