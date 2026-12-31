@@ -23,7 +23,7 @@ pub fn run_desktop() -> eframe::Result {
     let gallery_dir = default_desktop_gallery_dir();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Bebird")
+            .with_title("bebird-rs")
             .with_app_id("bebird-rs")
             .with_inner_size([440.0, 820.0])
             .with_min_inner_size([340.0, 560.0]),
@@ -31,7 +31,7 @@ pub fn run_desktop() -> eframe::Result {
     };
 
     eframe::run_native(
-        "Bebird",
+        "bebird-rs",
         options,
         Box::new(move |cc| Ok(Box::new(BebirdApp::new(cc, gallery_dir)))),
     )
@@ -81,7 +81,7 @@ extern "Rust" fn android_main(app: winit::platform::android::activity::AndroidAp
     };
 
     if let Err(err) = eframe::run_native(
-        "Bebird",
+        "bebird-rs",
         options,
         Box::new(move |cc| Ok(Box::new(BebirdApp::new(cc, gallery_dir, Some(platform))))),
     ) {

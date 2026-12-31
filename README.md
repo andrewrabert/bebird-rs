@@ -19,7 +19,6 @@ Implements both Bebird hardware protocol families without any vendor SDKs, cloud
 - **Smooth Gyro Stabilization**: Shortest-arc circular filtering with micro-jitter rejection and velocity-adaptive 60 fps interpolation.
 - **Auto-Hiding Floating HUD**: Translucent top/bottom controls auto-hide during live viewing and toggle on tap.
 - **Camera Controls & Capture**: LED brightness (live + EEPROM commit), tweezers open/close, ultrasonic/tooth-clean LEDs, W30 modes, STA/AP Wi-Fi provisioning, Board Info JSON editor, JPEG snapshots, MJPEG AVI recording, and an in-app gallery.
-- **Built-in Protocol Simulators**: Loopback **Demo HF** and **Demo ML** simulators for testing every feature without physical hardware.
 
 ## Protocol Documentation
 
@@ -71,7 +70,7 @@ just lint         # cargo fmt --check && cargo clippy --all-targets -- -D warnin
 
 - **Camera discovered, but battery/video times out while a VPN is active**:
   If you run an always-on or split-tunnel VPN (such as WireGuard / WG Tunnel) whose `AllowedIPs` includes `192.168.0.0/16` (or `0.0.0.0/0`) with `bypassable=false`, Android's VPN routing rule takes precedence over `ConnectivityManager.bindProcessToNetwork()`. Subnet broadcast discovery (`192.168.5.255`) still hits the kernel `local` table and succeeds, while unicast packets to `192.168.5.1` get routed into `tun0`.
-  **Fix**: Exclude **Bebird** (`io.github.andrewrabert.bebird`) in your VPN's app split-tunneling settings, or exclude `192.168.5.0/24` / `192.168.10.0/24` from `AllowedIPs`.
+  **Fix**: Exclude **bebird-rs** (`io.github.andrewrabert.bebird`) in your VPN's app split-tunneling settings, or exclude `192.168.5.0/24` / `192.168.10.0/24` from `AllowedIPs`.
 
 ## Project Layout
 
@@ -97,5 +96,5 @@ just lint         # cargo fmt --check && cargo clippy --all-targets -- -D warnin
         ├── ml.rs                 # Family 1 (BlackBee / ML) client, gyro & stream loops
         ├── discovery.rs          # Active broadcast/unicast scan & passive UDP listeners
         ├── ble.rs                # BLE GATT provisioning chunk encoder/decoder
-        └── mock.rs               # Loopback HF & ML protocol simulators
+        └── mock.rs               # Test-only loopback HF & ML mock cameras
 ```

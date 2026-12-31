@@ -88,7 +88,7 @@ min_sdk_version = 29
 target_sdk_version = 35
 
 [package.metadata.android.application]
-label = "Bebird"
+label = "bebird-rs"
 icon = "@mipmap/ic_launcher"
 
 [package.metadata.android.application.activity]

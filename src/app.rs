@@ -11,7 +11,6 @@ use crate::protocol::ble::{
     BLE_NOTIFY_CHAR_UUID, BLE_SERVICE_UUID, BLE_WRITE_CHAR_UUID, encode_ble_config_write,
 };
 use crate::protocol::discovery::{self, DiscoveredDevice, ScanReport};
-use crate::protocol::mock::MockCamera;
 use crate::protocol::{
     BatteryState, BatteryStatus, BoardInfo, ConnectionTarget, HF_DEFAULT_IP, ML_DEFAULT_IP,
     ModelSpec, ProtocolFamily, RemoteKeyEvent, SensorTelemetry, ToothCleanLeds, TweezerState,
@@ -153,9 +152,8 @@ pub struct BebirdApp {
     gallery_dir: PathBuf,
     tab: Tab,
 
-    // Active camera session + optional loopback simulator
+    // Active camera session
     session: Option<CameraSession>,
-    mock_camera: Option<MockCamera>,
     connected_family: Option<ProtocolFamily>,
     connected_addr: String,
 
@@ -272,7 +270,6 @@ impl BebirdApp {
             gallery_dir,
             tab: Tab::Live,
             session: None,
-            mock_camera: None,
             connected_family: None,
             connected_addr: String::new(),
             passive_stop,
@@ -507,48 +504,9 @@ impl BebirdApp {
         self.tab = Tab::Live;
     }
 
-    fn start_mock(&mut self, ctx: &egui::Context, family: ProtocolFamily) {
-        self.disconnect();
-        #[cfg(target_os = "android")]
-        if self.last_wifi_req_state != WifiRequestState::Connected
-            && let Some(platform) = &self.android
-        {
-            let _ = platform.clear_network_binding();
-        }
-        let res = match family {
-            ProtocolFamily::Hf => MockCamera::start_hf(false),
-            ProtocolFamily::Ml => MockCamera::start_ml(false),
-        };
-        match res {
-            Ok(mock) => {
-                let target = match family {
-                    ProtocolFamily::Hf => ConnectionTarget::Hf {
-                        ip: mock.ip,
-                        stream_url: None,
-                    },
-                    ProtocolFamily::Ml => ConnectionTarget::Ml { ip: mock.ip },
-                };
-                let ports = PortOverrides {
-                    ctrl_port: Some(mock.ctrl_port),
-                    video_udp_port: Some(mock.video_port),
-                    video_tcp_port: None,
-                    sensor_port: mock.sensor_port,
-                };
-                // IMPORTANT: connect_target() calls disconnect() which clears self.mock_camera.
-                // Keep `mock` alive as a local while connect_target starts CameraSession,
-                // then store it in self.mock_camera so it is NOT immediately dropped!
-                self.connect_target(ctx, target, ports, None);
-                self.mock_camera = Some(mock);
-                self.show_toast(format!("Started {} simulator", family.label()));
-            }
-            Err(err) => self.show_toast(format!("Failed to start simulator: {err}")),
-        }
-    }
-
     fn disconnect(&mut self) {
         self.stop_recording();
         self.session = None;
-        self.mock_camera = None;
         self.connected_family = None;
         self.connected_addr.clear();
         self.battery = None;
@@ -871,7 +829,7 @@ impl BebirdApp {
                     );
                     format!("[{fam}] {model}")
                 } else {
-                    "Bebird".to_string()
+                    "bebird-rs".to_string()
                 };
                 ui.label(
                     RichText::new(title)
@@ -969,9 +927,14 @@ impl BebirdApp {
                     })
                     .min_size(Vec2::new(cols[idx].available_width(), 38.0));
                     if cols[idx].add(btn).clicked() {
-                        self.tab = tab;
+                        if self.tab == Tab::Controls && tab == Tab::Controls {
+                            // Tapping active Controls button dismisses the floating sheet back to Live
+                            self.tab = Tab::Live;
+                        } else {
+                            self.tab = tab;
+                        }
                         self.touch_hud();
-                        if tab == Tab::Gallery {
+                        if self.tab == Tab::Gallery {
                             self.gallery_items = list_gallery(&self.gallery_dir);
                         }
                     }
@@ -981,15 +944,25 @@ impl BebirdApp {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn draw_live_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, safe: Rect) {
+    fn draw_live_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        safe: Rect,
+        excluded_rects: &[Rect],
+    ) {
         // 1. Live otoscope viewport fills the ENTIRE allocated rect (full window when streaming!)
         let vp_rect = ui.max_rect();
         let resp = ui.allocate_rect(vp_rect, Sense::click_and_drag());
         ui.painter()
             .rect_filled(vp_rect, 0.0, Color32::from_rgb(4, 5, 8));
 
-        // Pinch / scroll zoom on viewport
-        if resp.hovered() {
+        // Pinch / scroll zoom on viewport (only when pointer is not over a floating sheet/HUD)
+        let pointer_over_overlay = resp
+            .hover_pos()
+            .or_else(|| resp.interact_pointer_pos())
+            .is_some_and(|p| excluded_rects.iter().any(|r| r.contains(p)));
+        if resp.hovered() && !pointer_over_overlay {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.1 {
                 self.zoom = (self.zoom + scroll * 0.004).clamp(1.0, 4.0);
@@ -1002,20 +975,15 @@ impl BebirdApp {
             }
         }
 
-        // Tap anywhere on the live video (outside floating HUD panels) to show/hide the HUD
+        // Tap anywhere on the live video (outside floating HUD / Controls sheet):
+        // - If Controls sheet is open: dismiss it back to Live.
+        // - Otherwise when streaming: toggle floating HUD visibility.
         let streaming = self.session.is_some() && self.video_tex.is_some();
-        if streaming && resp.clicked() {
-            let over_hud = self.hud_visible
-                && resp.interact_pointer_pos().is_some_and(|p| {
-                    let hud_w = (safe.width() - 20.0).min(640.0);
-                    let x0 = safe.center().x - hud_w * 0.5;
-                    let x1 = safe.center().x + hud_w * 0.5;
-                    let in_x = p.x >= x0 && p.x <= x1;
-                    let in_top = p.y >= safe.min.y && p.y <= safe.min.y + 60.0;
-                    let in_bot = p.y >= safe.max.y - 230.0 && p.y <= safe.max.y;
-                    in_x && (in_top || in_bot)
-                });
-            if !over_hud {
+        if resp.clicked() && !pointer_over_overlay {
+            if self.tab == Tab::Controls {
+                self.tab = Tab::Live;
+                self.touch_hud();
+            } else if streaming {
                 self.hud_visible = !self.hud_visible;
                 if self.hud_visible {
                     self.hud_last_activity = Instant::now();
@@ -1106,7 +1074,7 @@ impl BebirdApp {
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new(
-                                    "Connect your phone to the Bebird Wi-Fi AP, then tap Scan, or launch a built-in protocol simulator.",
+                                    "Connect your phone to the Bebird Wi-Fi AP, then tap Auto Connect.",
                                 )
                                 .color(Color32::from_rgb(148, 163, 184)),
                             );
@@ -1129,36 +1097,18 @@ impl BebirdApp {
                                 }
                                 ui.add_space(8.0);
                             }
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new("Auto Connect").strong())
-                                            .fill(ACCENT)
-                                            .min_size(Vec2::new(115.0, 38.0)),
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Auto Connect").strong().color(BG_DARK),
                                     )
-                                    .clicked()
-                                {
-                                    self.start_active_scan(ctx, true);
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new("Demo HF")
-                                            .min_size(Vec2::new(90.0, 38.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.start_mock(ctx, ProtocolFamily::Hf);
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new("Demo ML")
-                                            .min_size(Vec2::new(90.0, 38.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.start_mock(ctx, ProtocolFamily::Ml);
-                                }
-                            });
+                                    .fill(ACCENT)
+                                    .min_size(Vec2::new(200.0, 38.0)),
+                                )
+                                .clicked()
+                            {
+                                self.start_active_scan(ctx, true);
+                            }
                         });
                     });
             });
@@ -1377,324 +1327,417 @@ impl BebirdApp {
 
     #[allow(clippy::too_many_lines)]
     fn draw_controls_tab(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(8.0);
-            ui.heading("Camera, Accessories & Diagnostics");
-            ui.add_space(6.0);
-
-            // Identified Hardware & Model Capabilities Card
-            if self.board_info.is_some() || self.remote_version.is_some() {
-                let spec = identify_model(self.board_info.as_ref(), self.remote_version);
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(24, 30, 42))
-                    .corner_radius(8.0)
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(51, 65, 85)))
-                    .inner_margin(10.0)
-                    .show(ui, |ui| {
-                        let name = spec.map_or_else(
-                            || {
-                                self.board_info
-                                    .as_ref()
-                                    .map_or("Unknown Model", BoardInfo::display_model)
-                            },
-                            |m| m.canonical_name,
-                        );
-                        let mut headline = name.to_string();
-                        if let Some(m) = spec {
-                            let _ = write!(
-                                headline,
-                                " (ID {}, {}, {})",
-                                m.product_id,
-                                m.sensor_tier_label(),
-                                m.category.label()
-                            );
-                        }
-                        ui.label(RichText::new(headline).strong().color(ACCENT));
-                        if let Some(b) = &self.board_info {
-                            let soc = b.soc.as_deref().unwrap_or("?");
-                            let fw = b.firmware.as_deref().unwrap_or("?");
-                            let hw = b.hardware.as_deref().unwrap_or("?");
-                            ui.label(
-                                RichText::new(format!(
-                                    "SoC: {soc} | FW: {fw} | HW: {hw} | FloatAngle: {} | 5G: {}",
-                                    b.float_angle.unwrap_or(false),
-                                    b.supports_wifi_5g()
-                                ))
-                                .small()
-                                .color(Color32::LIGHT_GRAY),
-                            );
-                        }
-                        if let Some(m) = spec {
-                            let mut caps = Vec::new();
-                            if let Some(fam) = self.connected_family
-                                && m.can_adjust_light(fam, self.board_info.as_ref())
-                            {
-                                caps.push("LED Dimming");
-                            }
-                            if m.has_tweezers {
-                                caps.push("Tweezers");
-                            }
-                            if m.should_crop_circle(self.board_info.as_ref()) {
-                                caps.push("Circular Crop");
-                            }
-                            if m.encrypted_ap {
-                                caps.push("WPA2 AP");
-                            }
-                            if !caps.is_empty() {
-                                ui.label(
-                                    RichText::new(format!("Capabilities: {}", caps.join(" • ")))
-                                        .small()
-                                        .color(SUCCESS),
-                                );
-                            }
-                        }
-                    });
-                ui.add_space(6.0);
-            }
-
-            // Optics & LED
-            egui::CollapsingHeader::new("Camera Optics & Lighting")
-                .default_open(true)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Brightness (0-100):");
-                        let mut b = self.brightness;
-                        let r = ui.add(egui::Slider::new(&mut b, 0..=100));
-                        if r.changed() {
-                            self.brightness = b;
-                            self.send_cmd(SessionCommand::SetBrightness {
-                                value: b,
-                                commit: false,
-                            });
-                        }
-                        if r.drag_stopped() {
-                            self.send_cmd(SessionCommand::SetBrightness {
-                                value: self.brightness,
-                                commit: true,
-                            });
-                        }
-                        if ui.button("Query").clicked() {
-                            self.send_cmd(SessionCommand::QueryBrightness);
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("HF Camera LED (66 3F):");
-                        if ui.button("LED ON (0,1)").clicked() {
-                            self.led_on = true;
-                            self.send_cmd(SessionCommand::TriggerLed(0, 1));
-                        }
-                        if ui.button("LED OFF (0,0)").clicked() {
-                            self.led_on = false;
-                            self.send_cmd(SessionCommand::TriggerLed(0, 0));
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("HF Effect (66 3B):");
-                        let mut eff = self.camera_effect;
-                        if ui.add(egui::Slider::new(&mut eff, 0..=5)).changed() {
-                            self.camera_effect = eff;
-                            self.send_cmd(SessionCommand::SetCameraEffect(eff));
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Manual Rotation Offset:");
-                        ui.add(
-                            egui::Slider::new(&mut self.manual_angle_offset, -180.0..=180.0)
-                                .suffix("°"),
-                        );
-                    });
-                });
-
-            // Tweezers
-            egui::CollapsingHeader::new("Tweezers Actuator (HF 66 40 / ML 0x1054)")
-                .default_open(true)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("State: {:?}", self.tweezers));
-                        if ui.button("Open (1)").clicked() {
-                            self.tweezers = TweezerState::Open;
-                            self.send_cmd(SessionCommand::SetTweezers(TweezerState::Open));
-                        }
-                        if ui.button("Close (2)").clicked() {
-                            self.tweezers = TweezerState::Closed;
-                            self.send_cmd(SessionCommand::SetTweezers(TweezerState::Closed));
-                        }
-                        if ui.button("Query (-2)").clicked() {
-                            self.send_cmd(SessionCommand::QueryTweezers);
-                        }
-                    });
-                });
-
-            // Tooth Cleaner & Oral Care
-            egui::CollapsingHeader::new("Oral Care, Motor & Disinfection")
-                .default_open(true)
-                .show(ui, |ui| {
+        egui::Frame::new()
+            .fill(FLOAT_BG)
+            .corner_radius(16.0)
+            .stroke(Stroke::new(1.0, FLOAT_BORDER))
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("ML 4-Channel Tooth-Clean LEDs (0x101C/0x101D)").strong(),
+                        RichText::new("Live Controls")
+                            .strong()
+                            .size(16.0)
+                            .color(Color32::WHITE),
                     );
-                    let mut leds = self.tooth_leds;
-                    let mut changed = false;
-                    changed |= ui
-                        .add(egui::Slider::new(&mut leds.camera, 0..=255).text("Camera"))
-                        .changed();
-                    changed |= ui
-                        .add(egui::Slider::new(&mut leds.blue, 0..=255).text("Blue"))
-                        .changed();
-                    changed |= ui
-                        .add(egui::Slider::new(&mut leds.white, 0..=255).text("White"))
-                        .changed();
-                    changed |= ui
-                        .add(egui::Slider::new(&mut leds.warm_blue, 0..=255).text("Warm/WB"))
-                        .changed();
-                    ui.horizontal(|ui| {
-                        if changed || ui.button("Apply LEDs").clicked() {
-                            self.tooth_leds = leds;
-                            self.send_cmd(SessionCommand::SetToothCleanLed(leds));
-                        }
-                        if ui.button("Read LEDs").clicked() {
-                            self.send_cmd(SessionCommand::QueryToothCleanLed);
-                        }
-                    });
-
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label("ML Ultrasonic Level (0x1052/53):");
-                        let mut ut = self.ut_level;
-                        if ui.add(egui::Slider::new(&mut ut, 0..=5)).changed() {
-                            self.ut_level = ut;
-                            self.send_cmd(SessionCommand::SetUtLevel(ut));
-                        }
-                        if ui.button("Query").clicked() {
-                            self.send_cmd(SessionCommand::QueryUtLevel);
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("HF Motor Speed (66 45):");
-                        let mut spd = self.motor_speed;
-                        if ui.add(egui::Slider::new(&mut spd, 0..=100)).changed() {
-                            self.motor_speed = spd;
-                            self.send_cmd(SessionCommand::SetMotorSpeed(spd));
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        if ui
-                            .checkbox(&mut self.disinf_on, "UV Disinfection (66 55)")
-                            .changed()
-                        {
-                            self.send_cmd(SessionCommand::SetDisinfection(self.disinf_on));
-                        }
-                        if ui
-                            .checkbox(&mut self.magneto_on, "Magnetometer Check (66 56)")
-                            .changed()
-                        {
-                            self.send_cmd(SessionCommand::SetMagnetoCheck(self.magneto_on));
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("E-Brush Data (66 46):");
-                        ui.text_edit_singleline(&mut self.ebrush_input);
-                        if ui.button("Send").clicked() {
-                            let data = self.ebrush_input.clone();
-                            self.send_cmd(SessionCommand::TriggerEBrush(data));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(RichText::new("Close ×").strong()).clicked() {
+                            self.tab = Tab::Live;
+                            self.touch_hud();
                         }
                     });
                 });
+                ui.add_space(4.0);
 
-            // W30 Controls
-            egui::CollapsingHeader::new("W30 Device Controls (66 72 / 66 73)")
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Mode (66 72 AA):");
-                        let mut m = self.w30_mode;
-                        if ui.add(egui::Slider::new(&mut m, 0..=5)).changed() {
-                            self.w30_mode = m;
-                            self.send_cmd(SessionCommand::W30ChangeMode(m));
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Power (66 72 A3):");
-                        let mut p = self.w30_power;
-                        if ui.add(egui::Slider::new(&mut p, 0..=5)).changed() {
-                            self.w30_power = p;
-                            self.send_cmd(SessionCommand::W30ChangePower(p));
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button("Mach Stop/Alt (AB 00)").clicked() {
-                            self.send_cmd(SessionCommand::W30ChangeMach(0xAB, 0));
-                        }
-                        if ui.button("Query 16B Status (66 73 00)").clicked() {
-                            self.send_cmd(SessionCommand::W30QueryInfo);
-                        }
-                    });
-                    if let Some(st) = &self.w30_status {
-                        ui.monospace(format!("W30 Status: {:02X?}", st.bytes));
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // 1. Optics, Lighting & Real-Time View (always at top for immediate feedback)
+                        egui::CollapsingHeader::new("Optics, Lighting & View")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("LED:");
+                                    let mut b = self.brightness;
+                                    let r = ui.add(
+                                        egui::Slider::new(&mut b, 0..=100)
+                                            .suffix("%")
+                                            .clamping(egui::SliderClamping::Always),
+                                    );
+                                    if r.changed() {
+                                        self.brightness = b;
+                                        self.send_cmd(SessionCommand::SetBrightness {
+                                            value: b,
+                                            commit: false,
+                                        });
+                                    }
+                                    if r.drag_stopped() {
+                                        self.send_cmd(SessionCommand::SetBrightness {
+                                            value: self.brightness,
+                                            commit: true,
+                                        });
+                                    }
+                                    if ui.button("Read").clicked() {
+                                        self.send_cmd(SessionCommand::QueryBrightness);
+                                    }
+                                });
 
-            // Telemetry & System
-            egui::CollapsingHeader::new("Sensors, Factory Modes & Power")
-                .default_open(false)
-                .show(ui, |ui| {
-                    if let Some(s) = &self.sensor_telemetry {
-                        ui.monospace(format!(
-                            "UDP 58098 Sensor: angle={} deg, aux={:?}, extra={}",
-                            s.angle_deg, s.aux, s.extra
-                        ));
-                    } else {
-                        ui.label("No UDP 58098 sensor packets received yet.");
-                    }
-                    if let Some(k) = &self.last_remote_key {
-                        ui.monospace(format!(
-                            "ML Remote Key (SETCMD 0x0090): key={}, count={}",
-                            k.key_val, k.press_count
-                        ));
-                    }
-                    if let Some(v) = self.remote_version {
-                        ui.monospace(format!("ML Firmware Version (0x1002): {v}"));
-                    }
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new("LED ON").fill(if self.led_on {
+                                                SUCCESS
+                                            } else {
+                                                Color32::from_rgb(38, 44, 58)
+                                            }),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.led_on = true;
+                                        self.send_cmd(SessionCommand::TriggerLed(0, 1));
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new("LED OFF").fill(if self.led_on {
+                                                Color32::from_rgb(38, 44, 58)
+                                            } else {
+                                                DANGER
+                                            }),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.led_on = false;
+                                        self.send_cmd(SessionCommand::TriggerLed(0, 0));
+                                    }
+                                    ui.separator();
+                                    ui.label("Effect:");
+                                    let mut eff = self.camera_effect;
+                                    if ui.add(egui::Slider::new(&mut eff, 0..=5)).changed() {
+                                        self.camera_effect = eff;
+                                        self.send_cmd(SessionCommand::SetCameraEffect(eff));
+                                    }
+                                });
 
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("HF Reliability ON").clicked() {
-                            self.send_cmd(SessionCommand::TriggerReliability(1));
-                        }
-                        if ui.button("HF Reliability OFF").clicked() {
-                            self.send_cmd(SessionCommand::TriggerReliability(0));
-                        }
-                        if ui
-                            .checkbox(&mut self.aging_on, "ML Aging (0x1058)")
-                            .changed()
-                        {
-                            self.send_cmd(SessionCommand::SetAging(self.aging_on));
-                        }
-                    });
+                                ui.horizontal(|ui| {
+                                    ui.label("Zoom:");
+                                    ui.add(
+                                        egui::Slider::new(&mut self.zoom, 1.0..=4.0).suffix("x"),
+                                    );
+                                    if self.zoom > 1.01 && ui.button("1x").clicked() {
+                                        self.zoom = 1.0;
+                                    }
+                                });
 
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("HF Reboot (66 3E)").clicked() {
-                            self.send_cmd(SessionCommand::Reboot);
+                                ui.horizontal(|ui| {
+                                    ui.label("Rotate:");
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.manual_angle_offset,
+                                            -180.0..=180.0,
+                                        )
+                                        .suffix("°"),
+                                    );
+                                    if ui.button("+90°").clicked() {
+                                        self.manual_angle_offset =
+                                            ((self.manual_angle_offset + 90.0 + 180.0)
+                                                .rem_euclid(360.0))
+                                                - 180.0;
+                                    }
+                                    if self.manual_angle_offset.abs() > 0.1
+                                        && ui.button("0°").clicked()
+                                    {
+                                        self.manual_angle_offset = 0.0;
+                                    }
+                                });
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.toggle_value(&mut self.gyro_stabilize, "Gyro Lock");
+                                    ui.toggle_value(&mut self.mirror_ear, "Left Ear Mirror");
+                                    ui.toggle_value(&mut self.circular_mask, "Circle Mask");
+                                });
+                            });
+
+                        // 2. Tweezers
+                        egui::CollapsingHeader::new("Tweezers Actuator (HF 66 40 / ML 0x1054)")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(format!("State: {:?}", self.tweezers));
+                                    if ui.button("Open").clicked() {
+                                        self.tweezers = TweezerState::Open;
+                                        self.send_cmd(SessionCommand::SetTweezers(
+                                            TweezerState::Open,
+                                        ));
+                                    }
+                                    if ui.button("Close").clicked() {
+                                        self.tweezers = TweezerState::Closed;
+                                        self.send_cmd(SessionCommand::SetTweezers(
+                                            TweezerState::Closed,
+                                        ));
+                                    }
+                                    if ui.button("Query").clicked() {
+                                        self.send_cmd(SessionCommand::QueryTweezers);
+                                    }
+                                });
+                            });
+
+                        // 3. Tooth Cleaner & Oral Care
+                        egui::CollapsingHeader::new("Oral Care, Motor & Disinfection")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("ML 4-Channel Tooth-Clean LEDs (0x101C/0x101D)")
+                                        .strong(),
+                                );
+                                let mut leds = self.tooth_leds;
+                                let mut changed = false;
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut leds.camera, 0..=255).text("Camera"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(egui::Slider::new(&mut leds.blue, 0..=255).text("Blue"))
+                                    .changed();
+                                changed |= ui
+                                    .add(egui::Slider::new(&mut leds.white, 0..=255).text("White"))
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut leds.warm_blue, 0..=255)
+                                            .text("Warm/WB"),
+                                    )
+                                    .changed();
+                                ui.horizontal(|ui| {
+                                    if changed || ui.button("Apply LEDs").clicked() {
+                                        self.tooth_leds = leds;
+                                        self.send_cmd(SessionCommand::SetToothCleanLed(leds));
+                                    }
+                                    if ui.button("Read LEDs").clicked() {
+                                        self.send_cmd(SessionCommand::QueryToothCleanLed);
+                                    }
+                                });
+
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label("Ultrasonic:");
+                                    let mut ut = self.ut_level;
+                                    if ui.add(egui::Slider::new(&mut ut, 0..=5)).changed() {
+                                        self.ut_level = ut;
+                                        self.send_cmd(SessionCommand::SetUtLevel(ut));
+                                    }
+                                    if ui.button("Query").clicked() {
+                                        self.send_cmd(SessionCommand::QueryUtLevel);
+                                    }
+                                });
+
+                                ui.horizontal(|ui| {
+                                    ui.label("Motor Speed:");
+                                    let mut spd = self.motor_speed;
+                                    if ui.add(egui::Slider::new(&mut spd, 0..=100)).changed() {
+                                        self.motor_speed = spd;
+                                        self.send_cmd(SessionCommand::SetMotorSpeed(spd));
+                                    }
+                                });
+
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .checkbox(&mut self.disinf_on, "UV Disinfection (66 55)")
+                                        .changed()
+                                    {
+                                        self.send_cmd(SessionCommand::SetDisinfection(
+                                            self.disinf_on,
+                                        ));
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut self.magneto_on,
+                                            "Magnetometer Check (66 56)",
+                                        )
+                                        .changed()
+                                    {
+                                        self.send_cmd(SessionCommand::SetMagnetoCheck(
+                                            self.magneto_on,
+                                        ));
+                                    }
+                                });
+
+                                ui.horizontal(|ui| {
+                                    ui.label("E-Brush:");
+                                    ui.text_edit_singleline(&mut self.ebrush_input);
+                                    if ui.button("Send").clicked() {
+                                        let data = self.ebrush_input.clone();
+                                        self.send_cmd(SessionCommand::TriggerEBrush(data));
+                                    }
+                                });
+                            });
+
+                        // 4. W30 Controls
+                        egui::CollapsingHeader::new("W30 Device Controls (66 72 / 66 73)")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Mode (66 72 AA):");
+                                    let mut m = self.w30_mode;
+                                    if ui.add(egui::Slider::new(&mut m, 0..=5)).changed() {
+                                        self.w30_mode = m;
+                                        self.send_cmd(SessionCommand::W30ChangeMode(m));
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Power (66 72 A3):");
+                                    let mut p = self.w30_power;
+                                    if ui.add(egui::Slider::new(&mut p, 0..=5)).changed() {
+                                        self.w30_power = p;
+                                        self.send_cmd(SessionCommand::W30ChangePower(p));
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Mach Stop/Alt").clicked() {
+                                        self.send_cmd(SessionCommand::W30ChangeMach(0xAB, 0));
+                                    }
+                                    if ui.button("Query 16B Status").clicked() {
+                                        self.send_cmd(SessionCommand::W30QueryInfo);
+                                    }
+                                });
+                                if let Some(st) = &self.w30_status {
+                                    ui.monospace(format!("W30 Status: {:02X?}", st.bytes));
+                                }
+                            });
+
+                        // 5. Identified Hardware & Capabilities
+                        if self.board_info.is_some() || self.remote_version.is_some() {
+                            let spec =
+                                identify_model(self.board_info.as_ref(), self.remote_version);
+                            let name = spec.map_or_else(
+                                || {
+                                    self.board_info
+                                        .as_ref()
+                                        .map_or("Unknown Model", BoardInfo::display_model)
+                                },
+                                |m| m.canonical_name,
+                            );
+                            let mut header = format!("Hardware Info ({name})");
+                            if let Some(m) = spec {
+                                let _ = write!(header, " — {}", m.sensor_tier_label());
+                            }
+                            egui::CollapsingHeader::new(header)
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    if let Some(m) = spec {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} (ID {}, {}, {})",
+                                                m.canonical_name,
+                                                m.product_id,
+                                                m.sensor_tier_label(),
+                                                m.category.label()
+                                            ))
+                                            .strong()
+                                            .color(ACCENT),
+                                        );
+                                    }
+                                    if let Some(b) = &self.board_info {
+                                        let soc = b.soc.as_deref().unwrap_or("?");
+                                        let fw = b.firmware.as_deref().unwrap_or("?");
+                                        let hw = b.hardware.as_deref().unwrap_or("?");
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "SoC: {soc} | FW: {fw} | HW: {hw} | FloatAngle: {} | 5G: {}",
+                                                b.float_angle.unwrap_or(false),
+                                                b.supports_wifi_5g()
+                                            ))
+                                            .small()
+                                            .color(Color32::LIGHT_GRAY),
+                                        );
+                                    }
+                                    if let Some(m) = spec {
+                                        let mut caps = Vec::new();
+                                        if let Some(fam) = self.connected_family
+                                            && m.can_adjust_light(fam, self.board_info.as_ref())
+                                        {
+                                            caps.push("LED Dimming");
+                                        }
+                                        if m.has_tweezers {
+                                            caps.push("Tweezers");
+                                        }
+                                        if m.should_crop_circle(self.board_info.as_ref()) {
+                                            caps.push("Circular Crop");
+                                        }
+                                        if m.encrypted_ap {
+                                            caps.push("WPA2 AP");
+                                        }
+                                        if !caps.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Capabilities: {}",
+                                                    caps.join(" • ")
+                                                ))
+                                                .small()
+                                                .color(SUCCESS),
+                                            );
+                                        }
+                                    }
+                                });
                         }
-                        if ui.button("ML Power Off (0x1019)").clicked() {
-                            self.send_cmd(SessionCommand::PowerOff);
-                        }
-                        if ui
-                            .add(egui::Button::new(
-                                RichText::new("HF Factory Reset (66 42)").color(DANGER),
-                            ))
-                            .clicked()
-                        {
-                            self.send_cmd(SessionCommand::ResetDefault);
-                        }
+
+                        // 6. Telemetry & System
+                        egui::CollapsingHeader::new("Sensors, Factory Modes & Power")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                if let Some(s) = &self.sensor_telemetry {
+                                    ui.monospace(format!(
+                                        "UDP 58098 Sensor: angle={} deg, aux={:?}, extra={}",
+                                        s.angle_deg, s.aux, s.extra
+                                    ));
+                                } else {
+                                    ui.label("No UDP 58098 sensor packets received yet.");
+                                }
+                                if let Some(k) = &self.last_remote_key {
+                                    ui.monospace(format!(
+                                        "ML Remote Key (SETCMD 0x0090): key={}, count={}",
+                                        k.key_val, k.press_count
+                                    ));
+                                }
+                                if let Some(v) = self.remote_version {
+                                    ui.monospace(format!("ML Firmware Version (0x1002): {v}"));
+                                }
+
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("HF Reliability ON").clicked() {
+                                        self.send_cmd(SessionCommand::TriggerReliability(1));
+                                    }
+                                    if ui.button("HF Reliability OFF").clicked() {
+                                        self.send_cmd(SessionCommand::TriggerReliability(0));
+                                    }
+                                    if ui
+                                        .checkbox(&mut self.aging_on, "ML Aging (0x1058)")
+                                        .changed()
+                                    {
+                                        self.send_cmd(SessionCommand::SetAging(self.aging_on));
+                                    }
+                                });
+
+                                ui.separator();
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("HF Reboot (66 3E)").clicked() {
+                                        self.send_cmd(SessionCommand::Reboot);
+                                    }
+                                    if ui.button("ML Power Off (0x1019)").clicked() {
+                                        self.send_cmd(SessionCommand::PowerOff);
+                                    }
+                                    if ui
+                                        .add(egui::Button::new(
+                                            RichText::new("HF Factory Reset (66 42)").color(DANGER),
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.send_cmd(SessionCommand::ResetDefault);
+                                    }
+                                });
+                            });
                     });
-                });
-        });
+            });
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1772,7 +1815,7 @@ impl BebirdApp {
                     });
             }
 
-            // Active scan & Simulator
+            // Active scan
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 let scan_lbl = if self.scan_in_progress {
@@ -1785,12 +1828,6 @@ impl BebirdApp {
                     .clicked()
                 {
                     self.start_active_scan(ctx, false);
-                }
-                if ui.button("Start HF Simulator").clicked() {
-                    self.start_mock(ctx, ProtocolFamily::Hf);
-                }
-                if ui.button("Start ML Simulator").clicked() {
-                    self.start_mock(ctx, ProtocolFamily::Ml);
                 }
                 if self.session.is_some() && ui.button("Disconnect").clicked() {
                     self.disconnect();
@@ -2273,45 +2310,116 @@ impl eframe::App for BebirdApp {
         let top_h = 42.0;
         let bottom_h = 54.0;
 
-        if self.tab == Tab::Live {
-            // Live video ALWAYS fills the entire window edge-to-edge (great on unfolded foldables)
+        if matches!(self.tab, Tab::Live | Tab::Controls) {
+            let controls_open = self.tab == Tab::Controls;
+            let show_hud = controls_open || !live_streaming || self.hud_visible;
+            let hud_margin = 10.0;
+            let hud_w = (safe.width() - hud_margin * 2.0).min(640.0);
+            let hud_x0 = safe.center().x - hud_w * 0.5;
+
+            let top_bar_rect = Rect::from_min_size(
+                Pos2::new(hud_x0, safe.min.y + 8.0),
+                Vec2::new(hud_w, top_h + 6.0),
+            );
+            let nav_y0 = safe.max.y - 8.0 - bottom_h;
+            let nav_rect =
+                Rect::from_min_size(Pos2::new(hud_x0, nav_y0), Vec2::new(hud_w, bottom_h + 4.0));
+
+            // Compute floating Controls sheet rect (side drawer on wide/unfolded screens,
+            // bottom half-sheet on narrow/folded phone screens) so live video stays visible.
+            let controls_sheet_rect = if controls_open {
+                let avail_top = top_bar_rect.max.y + 8.0;
+                let avail_bot = (nav_y0 - 8.0).max(avail_top + 120.0);
+                if safe.width() >= 620.0 {
+                    let sheet_w = (safe.width() * 0.42).clamp(300.0, 380.0);
+                    Rect::from_min_max(
+                        Pos2::new(safe.max.x - hud_margin - sheet_w, avail_top),
+                        Pos2::new(safe.max.x - hud_margin, avail_bot),
+                    )
+                } else {
+                    let sheet_h = ((avail_bot - avail_top) * 0.48)
+                        .clamp(220.0, (avail_bot - avail_top).max(220.0));
+                    Rect::from_min_max(
+                        Pos2::new(hud_x0, (avail_bot - sheet_h).max(avail_top)),
+                        Pos2::new(hud_x0 + hud_w, avail_bot),
+                    )
+                }
+            } else {
+                Rect::NOTHING
+            };
+
+            let live_bottom_rect = Rect::from_min_max(
+                Pos2::new(
+                    hud_x0,
+                    (safe.max.y - 8.0 - bottom_h - 8.0 - 150.0).max(safe.min.y + top_h + 16.0),
+                ),
+                Pos2::new(hud_x0 + hud_w, safe.max.y),
+            );
+
+            let mut excluded = Vec::new();
+            if show_hud {
+                excluded.push(top_bar_rect);
+                if controls_open {
+                    excluded.push(controls_sheet_rect);
+                    excluded.push(nav_rect);
+                } else {
+                    excluded.push(live_bottom_rect);
+                }
+            }
+
+            // Live video ALWAYS fills the entire window edge-to-edge behind floating controls!
             ui.scope_builder(egui::UiBuilder::new().max_rect(full_rect), |ui| {
-                self.draw_live_tab(ui, &ctx, safe);
+                self.draw_live_tab(ui, &ctx, safe, &excluded);
             });
 
             // Floating HUD overlays on Foreground layer so buttons/sliders never click through
             // to the full-window video tap-to-toggle handler.
-            let show_hud = !live_streaming || self.hud_visible;
             if show_hud {
-                let hud_margin = 10.0;
-                let hud_w = (safe.width() - hud_margin * 2.0).min(640.0);
-                let hud_x0 = safe.center().x - hud_w * 0.5;
-
                 // Floating top status bar
                 egui::Area::new(egui::Id::unique("floating_top_bar"))
                     .order(egui::Order::Foreground)
-                    .fixed_pos(Pos2::new(hud_x0, safe.min.y + 8.0))
+                    .fixed_pos(top_bar_rect.min)
                     .show(&ctx, |ui| {
                         ui.set_min_width(hud_w);
                         ui.set_max_width(hud_w);
                         self.draw_top_bar(ui, true);
                     });
 
-                // Floating bottom controls + nav stacked cleanly from bottom safe edge
-                let bottom_area_y =
-                    (safe.max.y - 8.0 - bottom_h - 8.0 - 150.0).max(safe.min.y + top_h + 16.0);
-                egui::Area::new(egui::Id::unique("floating_bottom_hud"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(Pos2::new(hud_x0, bottom_area_y))
-                    .show(&ctx, |ui| {
-                        ui.set_min_width(hud_w);
-                        ui.set_max_width(hud_w);
-                        ui.vertical(|ui| {
-                            self.draw_floating_live_controls(ui);
-                            ui.add_space(6.0);
+                if controls_open {
+                    // Floating translucent Controls drawer/sheet over live video
+                    egui::Area::new(egui::Id::unique("floating_controls_sheet"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(controls_sheet_rect.min)
+                        .show(&ctx, |ui| {
+                            ui.set_min_size(controls_sheet_rect.size());
+                            ui.set_max_size(controls_sheet_rect.size());
+                            self.draw_controls_tab(ui);
+                        });
+
+                    // Floating bottom nav bar
+                    egui::Area::new(egui::Id::unique("floating_controls_nav"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(nav_rect.min)
+                        .show(&ctx, |ui| {
+                            ui.set_min_width(hud_w);
+                            ui.set_max_width(hud_w);
                             self.draw_bottom_nav(ui, true);
                         });
-                    });
+                } else {
+                    // Floating bottom quick controls + nav stacked cleanly from bottom safe edge
+                    egui::Area::new(egui::Id::unique("floating_bottom_hud"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(live_bottom_rect.min)
+                        .show(&ctx, |ui| {
+                            ui.set_min_width(hud_w);
+                            ui.set_max_width(hud_w);
+                            ui.vertical(|ui| {
+                                self.draw_floating_live_controls(ui);
+                                ui.add_space(6.0);
+                                self.draw_bottom_nav(ui, true);
+                            });
+                        });
+                }
             }
         } else {
             let top_rect = Rect::from_min_max(safe.min, Pos2::new(safe.max.x, safe.min.y + top_h));
@@ -2329,8 +2437,7 @@ impl eframe::App for BebirdApp {
             ui.scope_builder(
                 egui::UiBuilder::new().max_rect(body_rect),
                 |ui| match self.tab {
-                    Tab::Live => unreachable!(),
-                    Tab::Controls => self.draw_controls_tab(ui),
+                    Tab::Live | Tab::Controls => unreachable!(),
                     Tab::Connect => self.draw_connect_tab(ui, &ctx),
                     Tab::Gallery => self.draw_gallery_tab(ui, &ctx),
                 },

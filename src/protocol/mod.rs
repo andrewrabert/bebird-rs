@@ -5,6 +5,7 @@ pub mod ble;
 pub mod discovery;
 pub mod hf;
 pub mod ml;
+#[cfg(test)]
 pub mod mock;
 pub mod models;
 
