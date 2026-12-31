@@ -7,15 +7,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-changed=assets/icon.svg");
+    println!("cargo:rerun-if-changed=android/res/mipmap-xxxhdpi/ic_launcher.png");
     println!("cargo:rerun-if-changed=android/BebirdWifiHelper.java");
     println!("cargo:rerun-if-env-changed=ANDROID_HOME");
     println!("cargo:rerun-if-env-changed=ANDROID_SDK_ROOT");
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set"));
+    prepare_app_icon(&out_dir);
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
         return;
     }
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set"));
     let sdk = find_android_sdk()
         .expect("ANDROID_HOME or ANDROID_SDK_ROOT with platforms/ and build-tools/");
     let android_jar = find_android_jar(&sdk).expect("android.jar inside $ANDROID_HOME/platforms/");
@@ -71,6 +75,21 @@ fn main() {
     let built_dex = dex_dir.join("classes.dex");
     let final_dex = out_dir.join("bebird_wifi_helper.dex");
     fs::copy(&built_dex, &final_dex).expect("copy classes.dex to bebird_wifi_helper.dex");
+}
+
+/// Rasterizes `assets/icon.svg` into `$OUT_DIR/app_icon.png` via `rsvg-convert` when available,
+/// falling back to the pre-rendered `android/res/mipmap-xxxhdpi/ic_launcher.png`.
+fn prepare_app_icon(out_dir: &Path) {
+    let dest = out_dir.join("app_icon.png");
+    let rendered = Command::new("rsvg-convert")
+        .args(["-w", "256", "-h", "256", "assets/icon.svg", "-o"])
+        .arg(&dest)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !rendered {
+        fs::copy("android/res/mipmap-xxxhdpi/ic_launcher.png", &dest)
+            .expect("copy fallback app icon PNG");
+    }
 }
 
 fn find_android_sdk() -> Option<PathBuf> {

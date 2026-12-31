@@ -17,14 +17,23 @@ use crate::protocol::{
     W30Status, identify_model,
 };
 use crate::session::{CameraSession, PortOverrides, SessionCommand, SessionEvent};
+use crate::ui::icons::{
+    Icon, paint_battery_glyph, paint_gyro_dial, paint_icon, paint_otoscope_emblem,
+};
+use crate::ui::theme;
+use crate::ui::widgets::{
+    self, Tone, accordion_card, action_button, badge_pill, icon_button, nav_tab_button,
+    paint_toast, pill_chip, precision_slider, record_button, segmented_control, shutter_button,
+    spec_tile, styled_text_input, toggle_switch, toggle_switch_row,
+};
 use crossbeam_channel::{Receiver, unbounded};
 use eframe::egui;
 use egui::{
-    Color32, ColorImage, Mesh, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions,
-    Vec2,
+    Align2, Color32, ColorImage, CornerRadius, FontId, Margin, Mesh, Pos2, Rect, RichText, Sense,
+    Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, pos2, vec2,
 };
-use std::collections::VecDeque;
-use std::f32::consts::TAU;
+use std::collections::{HashMap, VecDeque};
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -32,16 +41,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const BG_DARK: Color32 = Color32::from_rgb(14, 16, 22);
-const PANEL_BG: Color32 = Color32::from_rgb(22, 26, 34);
-const FLOAT_BG: Color32 = Color32::from_rgba_premultiplied(16, 20, 28, 205);
-const FLOAT_BORDER: Color32 = Color32::from_rgba_premultiplied(80, 100, 130, 110);
-const ACCENT: Color32 = Color32::from_rgb(56, 189, 248);
-const SUCCESS: Color32 = Color32::from_rgb(52, 211, 153);
-const WARN: Color32 = Color32::from_rgb(251, 191, 36);
-const DANGER: Color32 = Color32::from_rgb(248, 113, 113);
-
-const HUD_AUTO_HIDE_DELAY: Duration = Duration::from_millis(3500);
+const HUD_AUTO_HIDE_DELAY: Duration = Duration::from_millis(3800);
+const SHUTTER_FLASH_DURATION: Duration = Duration::from_millis(200);
 
 /// Shortest signed angular difference from `from_deg` to `to_deg` in `(-180.0, 180.0]`.
 fn shortest_angle_delta_deg(from_deg: f32, to_deg: f32) -> f32 {
@@ -90,11 +91,9 @@ impl GyroSmoother {
         let delta = shortest_angle_delta_deg(self.target_deg, wrapped);
         let abs_d = delta.abs();
         if abs_d >= 2.0 {
-            // Blend new sample into filtered target (rejects single-frame spikes while tracking turns)
             let w = if abs_d >= 12.0 { 0.7 } else { 0.45 };
             self.target_deg = (self.target_deg + delta * w).rem_euclid(360.0);
         } else {
-            // Very gentle drift tracking inside the 2° jitter band
             self.target_deg = (self.target_deg + delta * 0.12).rem_euclid(360.0);
         }
     }
@@ -116,7 +115,6 @@ impl GyroSmoother {
             self.display_deg = self.target_deg;
             return false;
         }
-        // Smoothly ramp smoothing rate from calm (5.5/s) for micro-jitter to snappy (14/s) for turns
         let t = ((abs_d - 4.0) / 14.0).clamp(0.0, 1.0);
         let rate = 5.5 + t * 8.5;
         let alpha = 1.0 - (-rate * dt).exp();
@@ -144,6 +142,13 @@ enum ManualMode {
     RawUrl,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GalleryFilter {
+    All,
+    Photos,
+    Videos,
+}
+
 /// Complete application state for `bebird-rs`.
 pub struct BebirdApp {
     #[cfg(target_os = "android")]
@@ -151,6 +156,8 @@ pub struct BebirdApp {
 
     gallery_dir: PathBuf,
     tab: Tab,
+    started_at: Instant,
+    logo_tex: Option<TextureHandle>,
 
     // Active camera session
     session: Option<CameraSession>,
@@ -193,6 +200,9 @@ pub struct BebirdApp {
     gyro_smoother: GyroSmoother,
     hud_visible: bool,
     hud_last_activity: Instant,
+    shutter_flash_at: Option<Instant>,
+    last_top_hud_rect: Rect,
+    last_bottom_hud_rect: Rect,
 
     // Camera & accessory state
     board_info: Option<BoardInfo>,
@@ -234,8 +244,11 @@ pub struct BebirdApp {
     // Media capture & gallery
     avi_writer: Option<(MjpegAviWriter, Instant)>,
     gallery_items: Vec<GalleryItem>,
+    gallery_filter: GalleryFilter,
+    gallery_thumbs: HashMap<PathBuf, TextureHandle>,
     selected_photo_path: Option<PathBuf>,
     selected_photo_tex: Option<TextureHandle>,
+    selected_photo_dims: Option<[usize; 2]>,
 
     // Status toast & diagnostic log
     toast: Option<(String, Instant)>,
@@ -249,7 +262,7 @@ impl BebirdApp {
         gallery_dir: PathBuf,
         #[cfg(target_os = "android")] android: Option<AndroidPlatform>,
     ) -> Self {
-        configure_theme(&cc.egui_ctx);
+        theme::configure_theme(&cc.egui_ctx);
         let _ = std::fs::create_dir_all(&gallery_dir);
 
         let (disc_tx, disc_rx) = unbounded::<DiscoveredDevice>();
@@ -260,6 +273,19 @@ impl BebirdApp {
             repaint_ctx.request_repaint();
         });
 
+        let logo_tex =
+            image::load_from_memory_with_format(crate::APP_ICON_PNG, image::ImageFormat::Png)
+                .ok()
+                .map(|img| {
+                    let rgba = img.to_rgba8();
+                    let ci = ColorImage::from_rgba_unmultiplied(
+                        [rgba.width() as usize, rgba.height() as usize],
+                        rgba.as_raw(),
+                    );
+                    cc.egui_ctx
+                        .load_texture("bebird_app_logo", ci, TextureOptions::LINEAR)
+                });
+
         let gallery_items = list_gallery(&gallery_dir);
         let mut logs = VecDeque::with_capacity(80);
         logs.push_back("Passive listeners active on UDP :58099 (HF) and :52110 (ML)".into());
@@ -269,6 +295,8 @@ impl BebirdApp {
             android,
             gallery_dir,
             tab: Tab::Live,
+            started_at: Instant::now(),
+            logo_tex,
             session: None,
             connected_family: None,
             connected_addr: String::new(),
@@ -305,6 +333,9 @@ impl BebirdApp {
             gyro_smoother: GyroSmoother::default(),
             hud_visible: true,
             hud_last_activity: Instant::now(),
+            shutter_flash_at: None,
+            last_top_hud_rect: Rect::NOTHING,
+            last_bottom_hud_rect: Rect::NOTHING,
             board_info: None,
             board_info_editor: String::new(),
             battery: None,
@@ -340,8 +371,11 @@ impl BebirdApp {
             ota_ml_port: "8080".into(),
             avi_writer: None,
             gallery_items,
+            gallery_filter: GalleryFilter::All,
+            gallery_thumbs: HashMap::new(),
             selected_photo_path: None,
             selected_photo_tex: None,
+            selected_photo_dims: None,
             toast: None,
             logs,
         }
@@ -399,7 +433,6 @@ impl BebirdApp {
     fn refresh_wifi_binding(&mut self) {
         #[cfg(target_os = "android")]
         if let Some(android) = &self.android {
-            // If an app-only WifiNetworkSpecifier link is already connected, keep its binding/IPs.
             if let Some(status) = android.poll_camera_wifi()
                 && status.state == WifiRequestState::Connected
             {
@@ -467,9 +500,6 @@ impl BebirdApp {
             self.board_info_editor = serde_json::to_string_pretty(info).unwrap_or_default();
         }
         let local_ip = if is_loopback {
-            // Bind client sockets explicitly to 127.0.0.1:0 so loopback traffic always
-            // routes over `lo`, even if Android's ConnectivityManager.bindProcessToNetwork()
-            // is currently bound to a Wi-Fi interface.
             Some(Ipv4Addr::LOCALHOST)
         } else {
             #[cfg(target_os = "android")]
@@ -478,8 +508,6 @@ impl BebirdApp {
             let p2p_bound = false;
 
             if p2p_bound {
-                // Match BebirdTube.Init(58090): bind to 0.0.0.0:0 so Android's
-                // ConnectivityManager.bindProcessToNetwork(network) routes sockets cleanly.
                 None
             } else {
                 match &target {
@@ -509,6 +537,8 @@ impl BebirdApp {
         self.session = None;
         self.connected_family = None;
         self.connected_addr.clear();
+        self.video_tex = None;
+        self.last_frame = None;
         self.battery = None;
         self.sensor_telemetry = None;
         self.w30_status = None;
@@ -533,12 +563,13 @@ impl BebirdApp {
         };
         match save_snapshot_jpeg(&self.gallery_dir, &frame.raw_jpeg) {
             Ok(path) => {
+                self.shutter_flash_at = Some(Instant::now());
                 self.gallery_items = list_gallery(&self.gallery_dir);
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("photo.jpg");
-                self.show_toast(format!("Saved snapshot {name}"));
+                self.show_toast(format!("Saved {name}"));
             }
             Err(err) => self.show_toast(format!("Snapshot failed: {err}")),
         }
@@ -560,7 +591,7 @@ impl BebirdApp {
         match MjpegAviWriter::create(path, frame.width as u32, frame.height as u32, fps) {
             Ok(writer) => {
                 self.avi_writer = Some((writer, Instant::now()));
-                self.show_toast("Recording MJPEG AVI...");
+                self.show_toast("Recording started");
             }
             Err(err) => self.show_toast(format!("Record failed: {err}")),
         }
@@ -583,8 +614,33 @@ impl BebirdApp {
         }
     }
 
+    fn open_gallery_photo(&mut self, ctx: &egui::Context, path: &PathBuf) {
+        if let Ok(bytes) = std::fs::read(path)
+            && let Ok(img) = image::load_from_memory(&bytes)
+        {
+            let rgba = img.to_rgba8();
+            let w = rgba.width() as usize;
+            let h = rgba.height() as usize;
+            let ci = ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
+            self.selected_photo_tex =
+                Some(ctx.load_texture("gallery_preview", ci, TextureOptions::LINEAR));
+            self.selected_photo_path = Some(path.clone());
+            self.selected_photo_dims = Some([w, h]);
+        }
+    }
+
+    fn delete_gallery_item(&mut self, path: &PathBuf) {
+        let _ = std::fs::remove_file(path);
+        self.gallery_thumbs.remove(path);
+        if self.selected_photo_path.as_ref() == Some(path) {
+            self.selected_photo_path = None;
+            self.selected_photo_tex = None;
+            self.selected_photo_dims = None;
+        }
+        self.gallery_items = list_gallery(&self.gallery_dir);
+    }
+
     fn poll_background(&mut self, ctx: &egui::Context) {
-        // Poll Android app-only WifiNetworkSpecifier link state transitions
         #[cfg(target_os = "android")]
         if let Some(status) = self
             .android
@@ -603,7 +659,7 @@ impl BebirdApp {
                 self.log(status.message.clone());
                 match status.state {
                     WifiRequestState::Connected => {
-                        self.show_toast("App-only camera Wi-Fi connected — settling link...");
+                        self.show_toast("Camera Wi-Fi connected — discovering device...");
                         self.pending_wifi_scan_at =
                             Some(Instant::now() + Duration::from_millis(600));
                     }
@@ -625,12 +681,10 @@ impl BebirdApp {
             self.start_active_scan(ctx, true);
         }
 
-        // Passive discovery updates
         while let Ok(dev) = self.discovery_rx.try_recv() {
             self.merge_discovered(dev);
         }
 
-        // Active scan completion
         if let Some(rx) = &self.scan_rx
             && let Ok(report) = rx.try_recv()
         {
@@ -657,13 +711,12 @@ impl BebirdApp {
                     };
                     self.connect_target(ctx, target, PortOverrides::default(), dev.board_info);
                 } else {
-                    self.show_toast("No camera found — check Connect tab logs");
+                    self.show_toast("No camera found — check Connect tab");
                     self.tab = Tab::Connect;
                 }
             }
         }
 
-        // Session events & frames
         let mut events = Vec::new();
         let mut latest_frame = None;
         if let Some(session) = &self.session {
@@ -761,11 +814,53 @@ impl BebirdApp {
             }
         }
 
-        // Clear expired toast
         if let Some((_, until)) = &self.toast
             && Instant::now() >= *until
         {
             self.toast = None;
+        }
+        if let Some(at) = self.shutter_flash_at
+            && at.elapsed() >= SHUTTER_FLASH_DURATION
+        {
+            self.shutter_flash_at = None;
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.selected_photo_path.is_some() {
+                self.selected_photo_path = None;
+                self.selected_photo_tex = None;
+                self.selected_photo_dims = None;
+            } else if self.tab == Tab::Controls {
+                self.tab = Tab::Live;
+                self.touch_hud();
+            }
+        }
+        if matches!(self.tab, Tab::Live | Tab::Controls) && self.session.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::P)) {
+                self.take_snapshot();
+                self.touch_hud();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::R)) {
+                self.toggle_recording();
+                self.touch_hud();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::G)) {
+                self.gyro_stabilize = !self.gyro_stabilize;
+                self.touch_hud();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::M)) {
+                self.mirror_ear = !self.mirror_ear;
+                self.touch_hud();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::C)) {
+                self.circular_mask = !self.circular_mask;
+                self.touch_hud();
+            }
         }
     }
 
@@ -794,141 +889,248 @@ impl BebirdApp {
         self.tab == Tab::Live && self.session.is_some() && self.video_tex.is_some()
     }
 
-    fn draw_top_bar(&mut self, ui: &mut egui::Ui, floating: bool) {
+    fn active_model_label(&self) -> String {
+        let spec = identify_model(self.board_info.as_ref(), self.remote_version);
+        spec.map_or_else(
+            || {
+                self.board_info.as_ref().map_or_else(
+                    || self.connected_addr.clone(),
+                    |b| b.display_model().to_string(),
+                )
+            },
+            |m: &ModelSpec| m.canonical_name.to_string(),
+        )
+    }
+
+    // ── Top Telemetry Header Bar ─────────────────────────────────────────────
+
+    fn draw_top_bar(&mut self, ui: &mut egui::Ui, floating: bool, opacity: f32) {
         let frame = if floating {
-            egui::Frame::new()
-                .fill(FLOAT_BG)
-                .corner_radius(14.0)
-                .stroke(Stroke::new(1.0, FLOAT_BORDER))
-                .inner_margin(egui::Margin::symmetric(12, 7))
+            theme::hud_glass_frame(opacity, 16, Margin::symmetric(12, 7))
         } else {
             egui::Frame::new()
-                .fill(PANEL_BG)
-                .inner_margin(egui::Margin::symmetric(12, 8))
+                .fill(theme::SURFACE_BAR)
+                .stroke(Stroke::new(1.0, Color32::TRANSPARENT))
+                .inner_margin(Margin::symmetric(14, 9))
         };
-        frame.show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let connected = self.session.is_some();
-                let dot_color = if connected { SUCCESS } else { Color32::GRAY };
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(dot_rect.center(), 4.5, dot_color);
 
-                let title = if connected {
+        let resp = frame.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                let connected = self.session.is_some();
+                let streaming = connected && self.video_tex.is_some();
+                let t = self.started_at.elapsed().as_secs_f32();
+                let pulse = (t * 3.0).sin().mul_add(0.5, 0.5);
+
+                // Live status indicator dot with ambient halo
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                let dot_c = dot_rect.center();
+                let dot_col = if streaming {
+                    theme::SUCCESS
+                } else if connected || self.scan_in_progress {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT_MUTED
+                };
+                if streaming || connected || self.scan_in_progress {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let halo_a = ((45.0 + pulse * 55.0) * opacity) as u8;
+                    ui.painter().circle_filled(
+                        dot_c,
+                        6.2,
+                        Color32::from_rgba_unmultiplied(
+                            dot_col.r(),
+                            dot_col.g(),
+                            dot_col.b(),
+                            halo_a,
+                        ),
+                    );
+                }
+                ui.painter()
+                    .circle_filled(dot_c, 3.8, theme::scale_alpha(dot_col, opacity));
+
+                if connected {
                     let fam = self
                         .connected_family
                         .map_or("RAW", ProtocolFamily::short_label);
-                    let spec = identify_model(self.board_info.as_ref(), self.remote_version);
-                    let model = spec.map_or_else(
-                        || {
-                            self.board_info
-                                .as_ref()
-                                .map_or(self.connected_addr.as_str(), BoardInfo::display_model)
-                        },
-                        |m: &ModelSpec| m.canonical_name,
-                    );
-                    format!("[{fam}] {model}")
-                } else {
-                    "bebird-rs".to_string()
-                };
-                ui.label(
-                    RichText::new(title)
-                        .strong()
-                        .size(15.0)
-                        .color(Color32::WHITE),
-                );
+                    badge_pill(ui, fam, Tone::Accent, opacity);
 
-                if connected && self.fps > 0.1 {
+                    let model = self.active_model_label();
                     ui.label(
-                        RichText::new(format!("{:.0} fps", self.fps))
-                            .small()
-                            .color(Color32::from_rgb(148, 163, 184)),
+                        RichText::new(model)
+                            .strong()
+                            .size(14.5)
+                            .color(theme::scale_alpha(theme::TEXT_PRIMARY, opacity)),
                     );
+
+                    if self.fps > 0.1 {
+                        ui.label(
+                            RichText::new(format!("{:.0} fps", self.fps))
+                                .monospace()
+                                .size(11.5)
+                                .color(theme::scale_alpha(theme::TEXT_MUTED, opacity)),
+                        );
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("bebird-rs")
+                            .strong()
+                            .size(15.0)
+                            .color(theme::scale_alpha(theme::TEXT_PRIMARY, opacity)),
+                    );
+                    if self.scan_in_progress {
+                        badge_pill(ui, "Scanning", Tone::Accent, opacity);
+                    } else if !self.discovered.is_empty() {
+                        badge_pill(
+                            ui,
+                            &format!("{} Ready", self.discovered.len()),
+                            Tone::Success,
+                            opacity,
+                        );
+                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Battery badge
+                    ui.spacing_mut().item_spacing.x = 10.0;
+
+                    // Drawn battery glyph + crisp percentage
                     if let Some(b) = self.battery {
                         let color = match b.state {
-                            BatteryState::Charging => ACCENT,
-                            BatteryState::Disconnected => DANGER,
-                            BatteryState::Discharging if b.percent <= 20 => DANGER,
-                            BatteryState::Discharging if b.percent <= 40 => WARN,
-                            BatteryState::Discharging => SUCCESS,
+                            BatteryState::Charging => theme::ACCENT_BRIGHT,
+                            BatteryState::Disconnected => theme::DANGER,
+                            BatteryState::Discharging if b.percent <= 20 => theme::DANGER,
+                            BatteryState::Discharging if b.percent <= 40 => theme::WARN,
+                            BatteryState::Discharging => theme::SUCCESS,
                         };
-                        let bolt = if b.state == BatteryState::Charging {
-                            " ⚡"
-                        } else {
-                            ""
-                        };
-                        let label = if let Some(mv) = b.voltage_mv {
-                            format!("{}%{bolt} ({:.2}V)", b.percent, f32::from(mv) / 1000.0)
-                        } else {
-                            format!("{}%{bolt}", b.percent)
-                        };
-                        ui.label(RichText::new(label).strong().color(color));
+                        let pct_lbl = ui.label(
+                            RichText::new(format!("{}%", b.percent))
+                                .monospace()
+                                .strong()
+                                .size(12.5)
+                                .color(theme::scale_alpha(color, opacity)),
+                        );
+                        let (bat_rect, bat_resp) =
+                            ui.allocate_exact_size(vec2(24.0, 12.5), Sense::hover());
+                        paint_battery_glyph(
+                            ui.painter(),
+                            bat_rect,
+                            b.percent,
+                            b.state == BatteryState::Charging,
+                            theme::scale_alpha(color, opacity),
+                        );
+                        if let Some(mv) = b.voltage_mv {
+                            let tip = format!("{:.2} V ({:?})", f32::from(mv) / 1000.0, b.state);
+                            pct_lbl.on_hover_text(&tip);
+                            bat_resp.on_hover_text(&tip);
+                        }
                     }
 
-                    // Recording timer badge
-                    if let Some((_, started)) = &self.avi_writer {
-                        let secs = started.elapsed().as_secs();
+                    // Live gyro horizon dial + degree readout
+                    if connected {
+                        let deg = self.gyro_smoother.display_deg();
                         ui.label(
-                            RichText::new(format!("REC {:02}:{:02}", secs / 60, secs % 60))
-                                .strong()
-                                .color(DANGER),
+                            RichText::new(format!("{deg:5.1}°"))
+                                .monospace()
+                                .size(12.0)
+                                .color(theme::scale_alpha(theme::TEXT_SECONDARY, opacity)),
+                        );
+                        let (dial_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        paint_gyro_dial(
+                            ui.painter(),
+                            dial_rect.center(),
+                            6.5,
+                            deg,
+                            theme::scale_alpha(
+                                if self.gyro_stabilize {
+                                    theme::ACCENT_BRIGHT
+                                } else {
+                                    theme::TEXT_MUTED
+                                },
+                                opacity,
+                            ),
                         );
                     }
 
-                    // Live gyro readout
-                    if self.session.is_some() {
-                        ui.label(
-                            RichText::new(format!("{:.1}°", self.gyro_smoother.display_deg()))
-                                .color(Color32::from_rgb(186, 230, 253)),
+                    // Live pulsing REC timer pill
+                    if let Some((_, started)) = &self.avi_writer {
+                        let secs = started.elapsed().as_secs();
+                        let label = format!("{:02}:{:02}", secs / 60, secs % 60);
+                        let (rec_rect, _) =
+                            ui.allocate_exact_size(vec2(66.0, 22.0), Sense::hover());
+                        ui.painter().rect(
+                            rec_rect,
+                            CornerRadius::same(11),
+                            theme::scale_alpha(theme::DANGER_SOFT, opacity),
+                            Stroke::new(1.0, theme::scale_alpha(theme::DANGER_BORDER, opacity)),
+                            StrokeKind::Inside,
+                        );
+                        let blink = (t * 4.5).sin() > -0.2;
+                        if blink {
+                            ui.painter().circle_filled(
+                                pos2(rec_rect.min.x + 11.0, rec_rect.center().y),
+                                3.5,
+                                theme::scale_alpha(theme::DANGER, opacity),
+                            );
+                        }
+                        ui.painter().text(
+                            pos2(rec_rect.min.x + 21.0, rec_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            label,
+                            FontId::monospace(11.5),
+                            theme::scale_alpha(theme::DANGER, opacity),
                         );
                     }
                 });
             });
         });
+
+        // Subtle hairline divider below non-floating header
+        if !floating {
+            let r = resp.response.rect;
+            ui.painter().line_segment(
+                [pos2(r.min.x, r.max.y), pos2(r.max.x, r.max.y)],
+                Stroke::new(1.0, theme::BORDER_SUBTLE),
+            );
+        }
     }
 
-    fn draw_bottom_nav(&mut self, ui: &mut egui::Ui, floating: bool) {
+    // ── Bottom Navigation Bar ────────────────────────────────────────────────
+
+    fn draw_bottom_nav(&mut self, ui: &mut egui::Ui, floating: bool, opacity: f32) {
         let frame = if floating {
-            egui::Frame::new()
-                .fill(FLOAT_BG)
-                .corner_radius(14.0)
-                .stroke(Stroke::new(1.0, FLOAT_BORDER))
-                .inner_margin(egui::Margin::symmetric(8, 6))
+            theme::hud_glass_frame(opacity, 16, Margin::symmetric(6, 5))
         } else {
             egui::Frame::new()
-                .fill(PANEL_BG)
-                .inner_margin(egui::Margin::symmetric(8, 6))
+                .fill(theme::SURFACE_BAR)
+                .inner_margin(Margin::symmetric(8, 5))
         };
-        frame.show(ui, |ui| {
+        let resp = frame.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let disc_badge = if self.session.is_none() {
+                self.discovered.len()
+            } else {
+                0
+            };
+            let tabs = [
+                (Tab::Live, Icon::Live, "Live", 0),
+                (Tab::Controls, Icon::Controls, "Controls", 0),
+                (Tab::Connect, Icon::Wifi, "Connect", disc_badge),
+                (
+                    Tab::Gallery,
+                    Icon::Gallery,
+                    "Gallery",
+                    self.gallery_items.len(),
+                ),
+            ];
             ui.columns(4, |cols| {
-                let tabs = [
-                    (Tab::Live, "Live"),
-                    (Tab::Controls, "Controls"),
-                    (Tab::Connect, "Connect"),
-                    (Tab::Gallery, "Gallery"),
-                ];
-                for (idx, (tab, label)) in tabs.into_iter().enumerate() {
+                for (idx, (tab, icon, label, badge)) in tabs.into_iter().enumerate() {
                     let active = self.tab == tab;
-                    let btn = egui::Button::new(
-                        RichText::new(label).size(14.0).strong().color(if active {
-                            BG_DARK
-                        } else {
-                            Color32::LIGHT_GRAY
-                        }),
-                    )
-                    .fill(if active {
-                        ACCENT
-                    } else {
-                        Color32::from_rgb(32, 37, 48)
-                    })
-                    .min_size(Vec2::new(cols[idx].available_width(), 38.0));
-                    if cols[idx].add(btn).clicked() {
+                    if nav_tab_button(&mut cols[idx], icon, label, active, badge, opacity).clicked()
+                    {
                         if self.tab == Tab::Controls && tab == Tab::Controls {
-                            // Tapping active Controls button dismisses the floating sheet back to Live
                             self.tab = Tab::Live;
                         } else {
                             self.tab = tab;
@@ -941,9 +1143,18 @@ impl BebirdApp {
                 }
             });
         });
+
+        if !floating {
+            let r = resp.response.rect;
+            ui.painter().line_segment(
+                [pos2(r.min.x, r.min.y), pos2(r.max.x, r.min.y)],
+                Stroke::new(1.0, theme::BORDER_SUBTLE),
+            );
+        }
     }
 
-    #[allow(clippy::too_many_lines)]
+    // ── Full-Window Live Optical Viewport ────────────────────────────────────
+
     fn draw_live_tab(
         &mut self,
         ui: &mut egui::Ui,
@@ -951,17 +1162,15 @@ impl BebirdApp {
         safe: Rect,
         excluded_rects: &[Rect],
     ) {
-        // 1. Live otoscope viewport fills the ENTIRE allocated rect (full window when streaming!)
         let vp_rect = ui.max_rect();
         let resp = ui.allocate_rect(vp_rect, Sense::click_and_drag());
-        ui.painter()
-            .rect_filled(vp_rect, 0.0, Color32::from_rgb(4, 5, 8));
+        ui.painter().rect_filled(vp_rect, 0.0, theme::VIEWPORT_BG);
 
-        // Pinch / scroll zoom on viewport (only when pointer is not over a floating sheet/HUD)
         let pointer_over_overlay = resp
             .hover_pos()
             .or_else(|| resp.interact_pointer_pos())
             .is_some_and(|p| excluded_rects.iter().any(|r| r.contains(p)));
+
         if resp.hovered() && !pointer_over_overlay {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.1 {
@@ -975,9 +1184,6 @@ impl BebirdApp {
             }
         }
 
-        // Tap anywhere on the live video (outside floating HUD / Controls sheet):
-        // - If Controls sheet is open: dismiss it back to Live.
-        // - Otherwise when streaming: toggle floating HUD visibility.
         let streaming = self.session.is_some() && self.video_tex.is_some();
         if resp.clicked() && !pointer_over_overlay {
             if self.tab == Tab::Controls {
@@ -1008,1247 +1214,2642 @@ impl BebirdApp {
                 self.zoom,
                 self.circular_mask,
             );
+
+            // Tactile camera shutter flash feedback
+            if let Some(at) = self.shutter_flash_at {
+                let prog = (at.elapsed().as_secs_f32() / SHUTTER_FLASH_DURATION.as_secs_f32())
+                    .clamp(0.0, 1.0);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let alpha = ((1.0 - prog) * (1.0 - prog) * 145.0) as u8;
+                ui.painter().rect_filled(
+                    vp_rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(230, 248, 255, alpha),
+                );
+            }
         } else if self.session.is_some() {
-            // Connected, waiting for first video frame — show live diagnostic log lines
-            let center_rect = Rect::from_center_size(
-                safe.center(),
-                Vec2::new((safe.width() - 24.0).min(420.0), 220.0),
-            );
-            ui.scope_builder(egui::UiBuilder::new().max_rect(center_rect), |ui| {
-                egui::Frame::new()
-                    .fill(PANEL_BG)
-                    .corner_radius(14.0)
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(51, 65, 85)))
-                    .inner_margin(12.0)
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Waiting for video from {}...",
-                                    self.connected_addr
-                                ))
-                                .strong()
-                                .size(15.0)
-                                .color(ACCENT),
-                            );
-                            if !self.wifi_status_line.is_empty() {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(&self.wifi_status_line)
-                                        .small()
-                                        .color(Color32::GRAY),
-                                );
-                            }
-                            ui.add_space(6.0);
-                            for line in self.logs.iter().rev().take(6).rev() {
-                                ui.label(
-                                    RichText::new(line)
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(Color32::LIGHT_GRAY),
-                                );
-                            }
-                        });
-                    });
-            });
+            self.draw_connecting_overlay(ui, safe);
         } else {
-            // Disconnected welcome overlay with quick-start buttons
-            let center_rect = Rect::from_center_size(
-                safe.center(),
-                Vec2::new((safe.width() - 32.0).min(360.0), 210.0),
-            );
-            ui.scope_builder(egui::UiBuilder::new().max_rect(center_rect), |ui| {
-                egui::Frame::new()
-                    .fill(PANEL_BG)
-                    .corner_radius(14.0)
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(51, 65, 85)))
-                    .inner_margin(16.0)
-                    .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("No Camera Connected")
-                                    .strong()
-                                    .size(18.0)
-                                    .color(Color32::WHITE),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(
-                                    "Connect your phone to the Bebird Wi-Fi AP, then tap Auto Connect.",
-                                )
-                                .color(Color32::from_rgb(148, 163, 184)),
-                            );
-                            ui.add_space(12.0);
-                            #[cfg(target_os = "android")]
-                            {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Connect Camera Wi-Fi (App-Only)")
-                                                .strong()
-                                                .color(BG_DARK),
-                                        )
-                                        .fill(SUCCESS)
-                                        .min_size(Vec2::new(260.0, 42.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.request_app_only_camera_wifi();
-                                }
-                                ui.add_space(8.0);
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Auto Connect").strong().color(BG_DARK),
-                                    )
-                                    .fill(ACCENT)
-                                    .min_size(Vec2::new(200.0, 38.0)),
-                                )
-                                .clicked()
-                            {
-                                self.start_active_scan(ctx, true);
-                            }
-                        });
-                    });
-            });
+            self.draw_welcome_overlay(ui, ctx, safe);
         }
 
-        // Minimal recording pill even when the HUD is auto-hidden
+        // Minimal floating recording pill even when the HUD is auto-hidden
         if streaming
             && !self.hud_visible
             && let Some((_, started)) = &self.avi_writer
         {
             let secs = started.elapsed().as_secs();
-            let pill = Rect::from_min_size(
-                Pos2::new(safe.min.x + 12.0, safe.min.y + 10.0),
-                Vec2::new(92.0, 26.0),
+            let pill =
+                Rect::from_min_size(pos2(safe.min.x + 14.0, safe.min.y + 12.0), vec2(96.0, 28.0));
+            ui.painter().rect(
+                pill,
+                CornerRadius::same(14),
+                Color32::from_rgba_unmultiplied(14, 20, 29, 215),
+                Stroke::new(1.0, theme::DANGER_BORDER),
+                StrokeKind::Inside,
             );
-            ui.painter().rect_filled(pill, 13.0, FLOAT_BG);
+            let blink = (self.started_at.elapsed().as_secs_f32() * 4.5).sin() > -0.2;
+            if blink {
+                ui.painter().circle_filled(
+                    pos2(pill.min.x + 14.0, pill.center().y),
+                    4.0,
+                    theme::DANGER,
+                );
+            }
             ui.painter().text(
-                pill.center(),
-                egui::Align2::CENTER_CENTER,
-                format!("● REC {:02}:{:02}", secs / 60, secs % 60),
-                egui::FontId::proportional(12.0),
-                DANGER,
+                pos2(pill.min.x + 25.0, pill.center().y),
+                Align2::LEFT_CENTER,
+                format!("REC {:02}:{:02}", secs / 60, secs % 60),
+                FontId::monospace(11.5),
+                theme::DANGER,
             );
         }
 
-        // Toast overlay (floats cleanly below top bar if visible, or near top safe edge)
-        if let Some((msg, _)) = &self.toast {
+        // Floating Toast Notification with gentle fade-out
+        if let Some((msg, until)) = &self.toast {
+            let rem = until
+                .saturating_duration_since(Instant::now())
+                .as_secs_f32();
+            let alpha = (rem / 0.35).clamp(0.0, 1.0);
             let toast_y = if !streaming || self.hud_visible {
-                safe.top() + 68.0
+                safe.top() + 74.0
             } else {
-                safe.top() + 24.0
+                safe.top() + 28.0
             };
-            let toast_rect = Rect::from_center_size(
-                Pos2::new(safe.center().x, toast_y),
-                Vec2::new((safe.width() - 32.0).min(360.0), 30.0),
-            );
-            ui.painter()
-                .rect_filled(toast_rect, 15.0, Color32::from_black_alpha(205));
-            ui.painter().text(
-                toast_rect.center(),
-                egui::Align2::CENTER_CENTER,
+            paint_toast(
+                ui.painter(),
+                pos2(safe.center().x, toast_y),
+                (safe.width() - 32.0).min(380.0),
                 msg,
-                egui::FontId::proportional(13.0),
-                Color32::WHITE,
+                alpha,
             );
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn draw_floating_live_controls(&mut self, ui: &mut egui::Ui) {
-        let mut interacted = false;
-        egui::Frame::new()
-            .fill(FLOAT_BG)
-            .corner_radius(16.0)
-            .stroke(Stroke::new(1.0, FLOAT_BORDER))
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                // Row 1: Primary capture & actuator buttons
-                ui.columns(4, |cols| {
-                    if cols[0]
-                        .add(
-                            egui::Button::new(RichText::new("Photo").strong())
-                                .min_size(Vec2::new(cols[0].available_width(), 38.0)),
-                        )
-                        .clicked()
-                    {
-                        self.take_snapshot();
-                        interacted = true;
-                    }
+    fn draw_welcome_overlay(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, safe: Rect) {
+        let pulse_t = (self.started_at.elapsed().as_secs_f32() * 0.55).fract();
+        let card_w = (safe.width() - 32.0).min(390.0);
+        // Center optically in the vertical corridor between floating top bar and bottom nav
+        let top_edge = safe.min.y + 62.0;
+        let bot_edge = (safe.max.y - 74.0).max(top_edge + 260.0);
+        let card_h = (bot_edge - top_edge).min(410.0);
+        let center_y = f32::midpoint(top_edge, bot_edge);
+        let card_rect =
+            Rect::from_center_size(pos2(safe.center().x, center_y), vec2(card_w, card_h));
 
-                    let rec = self.avi_writer.is_some();
-                    if cols[1]
-                        .add(
-                            egui::Button::new(
-                                RichText::new(if rec { "Stop Rec" } else { "Record" })
-                                    .strong()
-                                    .color(if rec {
-                                        Color32::WHITE
-                                    } else {
-                                        Color32::LIGHT_GRAY
-                                    }),
+        ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+            ui.vertical_centered(|ui| {
+                theme::sheet_glass_frame(20, Margin::symmetric(22, 22)).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        // Official app logo rendered from assets/icon.svg
+                        let (emblem_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(92.0), Sense::hover());
+                        paint_otoscope_emblem(
+                            ui.painter(),
+                            emblem_rect.center(),
+                            38.0,
+                            pulse_t,
+                            self.scan_in_progress,
+                            self.logo_tex.as_ref(),
+                        );
+
+                        ui.add_space(10.0);
+                        let heading = if self.scan_in_progress {
+                            "Searching for Camera..."
+                        } else {
+                            "Ready to Connect"
+                        };
+                        ui.label(
+                            RichText::new(heading)
+                                .strong()
+                                .size(19.0)
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Power on your Bebird otoscope and join its Wi-Fi network to start live viewing.",
                             )
-                            .fill(if rec {
-                                DANGER
-                            } else {
-                                Color32::from_rgb(38, 44, 58)
-                            })
-                            .min_size(Vec2::new(cols[1].available_width(), 38.0)),
-                        )
-                        .clicked()
-                    {
-                        self.toggle_recording();
-                        interacted = true;
-                    }
+                            .size(13.0)
+                            .color(theme::TEXT_SECONDARY),
+                        );
 
-                    let tw_open = self.tweezers == TweezerState::Open;
-                    if cols[2]
-                        .add(
-                            egui::Button::new(
-                                RichText::new(if tw_open { "Twz: Open" } else { "Twz: Closed" })
-                                    .strong(),
+                        // If passive discovery already found a device, offer a 1-tap connect card!
+                        if let Some(dev) = self.discovered.first().cloned() {
+                            ui.add_space(14.0);
+                            let model = dev
+                                .board_info
+                                .as_ref()
+                                .and_then(BoardInfo::model_spec)
+                                .map_or_else(
+                                    || {
+                                        dev.board_info.as_ref().map_or(
+                                            "Bebird Camera",
+                                            BoardInfo::display_model,
+                                        )
+                                    },
+                                    |m| m.canonical_name,
+                                );
+                            let label = format!("Connect to {model} ({})", dev.ip);
+                            if action_button(
+                                ui,
+                                Some(Icon::Wifi),
+                                &label,
+                                Tone::Success,
+                                true,
+                                vec2(ui.available_width(), 42.0),
                             )
-                            .fill(if tw_open {
-                                SUCCESS
-                            } else {
-                                Color32::from_rgb(38, 44, 58)
-                            })
-                            .min_size(Vec2::new(cols[2].available_width(), 38.0)),
-                        )
-                        .clicked()
-                    {
-                        let next = self.tweezers.toggled();
-                        self.tweezers = next;
-                        self.send_cmd(SessionCommand::SetTweezers(next));
-                        interacted = true;
-                    }
-
-                    let ear_lbl = if self.mirror_ear {
-                        "Left Ear"
-                    } else {
-                        "Right Ear"
-                    };
-                    if cols[3]
-                        .add(
-                            egui::Button::new(RichText::new(ear_lbl).strong())
-                                .fill(if self.mirror_ear {
-                                    ACCENT
-                                } else {
-                                    Color32::from_rgb(38, 44, 58)
-                                })
-                                .min_size(Vec2::new(cols[3].available_width(), 38.0)),
-                        )
-                        .clicked()
-                    {
-                        self.mirror_ear = !self.mirror_ear;
-                        interacted = true;
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // Row 2: Brightness & zoom sliders
-                ui.horizontal(|ui| {
-                    ui.label("LED");
-                    let mut b = self.brightness;
-                    let slider = ui.add(
-                        egui::Slider::new(&mut b, 0..=100)
-                            .suffix("%")
-                            .clamping(egui::SliderClamping::Always),
-                    );
-                    if slider.changed() {
-                        self.brightness = b;
-                        self.send_cmd(SessionCommand::SetBrightness {
-                            value: b,
-                            commit: false,
-                        });
-                        interacted = true;
-                    }
-                    if slider.dragged() {
-                        interacted = true;
-                    }
-                    if slider.drag_stopped() {
-                        self.send_cmd(SessionCommand::SetBrightness {
-                            value: self.brightness,
-                            commit: true,
-                        });
-                        interacted = true;
-                    }
-
-                    ui.separator();
-                    ui.label("Zoom");
-                    let z_resp = ui.add(egui::Slider::new(&mut self.zoom, 1.0..=4.0).suffix("x"));
-                    if z_resp.changed() || z_resp.dragged() {
-                        interacted = true;
-                    }
-                });
-
-                ui.add_space(4.0);
-
-                // Row 3: Viewport toggles
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .toggle_value(&mut self.gyro_stabilize, "Gyro Lock")
-                        .clicked()
-                    {
-                        interacted = true;
-                    }
-                    if ui
-                        .toggle_value(&mut self.circular_mask, "Circle Mask")
-                        .clicked()
-                    {
-                        interacted = true;
-                    }
-                    if ui.button("Rotate +90°").clicked() {
-                        self.manual_angle_offset = (self.manual_angle_offset + 90.0) % 360.0;
-                        interacted = true;
-                    }
-                    if self.zoom > 1.01 && ui.button("1x").clicked() {
-                        self.zoom = 1.0;
-                        interacted = true;
-                    }
-                    if self.session.is_some()
-                        && ui
-                            .add(egui::Button::new(RichText::new("Disconnect").color(DANGER)))
                             .clicked()
-                    {
-                        self.disconnect();
-                        interacted = true;
-                    }
+                            {
+                                let target = match dev.family {
+                                    ProtocolFamily::Hf => ConnectionTarget::Hf {
+                                        ip: dev.ip,
+                                        stream_url: None,
+                                    },
+                                    ProtocolFamily::Ml => ConnectionTarget::Ml { ip: dev.ip },
+                                };
+                                self.connect_target(
+                                    ctx,
+                                    target,
+                                    PortOverrides::default(),
+                                    dev.board_info,
+                                );
+                            }
+                        }
+
+                        ui.add_space(14.0);
+                        #[cfg(target_os = "android")]
+                        {
+                            if action_button(
+                                ui,
+                                Some(Icon::Wifi),
+                                "Connect Camera Wi-Fi (App-Only)",
+                                Tone::Success,
+                                true,
+                                vec2(ui.available_width(), 42.0),
+                            )
+                            .clicked()
+                            {
+                                self.request_app_only_camera_wifi();
+                            }
+                            ui.add_space(8.0);
+                        }
+
+                        let scan_lbl = if self.scan_in_progress {
+                            "Scanning Network..."
+                        } else {
+                            "Auto Connect"
+                        };
+                        ui.add_enabled_ui(!self.scan_in_progress, |ui| {
+                            if action_button(
+                                ui,
+                                Some(Icon::Scan),
+                                scan_lbl,
+                                Tone::Accent,
+                                true,
+                                vec2(ui.available_width(), 42.0),
+                            )
+                            .clicked()
+                            {
+                                self.start_active_scan(ctx, true);
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        if action_button(
+                            ui,
+                            Some(Icon::Sliders),
+                            "Manual Setup & Diagnostics",
+                            Tone::Neutral,
+                            false,
+                            vec2(ui.available_width(), 36.0),
+                        )
+                        .clicked()
+                        {
+                            self.tab = Tab::Connect;
+                        }
+                    });
                 });
             });
+        });
+    }
+
+    fn draw_connecting_overlay(&mut self, ui: &mut egui::Ui, safe: Rect) {
+        let pulse_t = (self.started_at.elapsed().as_secs_f32() * 0.7).fract();
+        let card_w = (safe.width() - 32.0).min(420.0);
+        let top_edge = safe.min.y + 62.0;
+        let bot_edge = (safe.max.y - 74.0).max(top_edge + 260.0);
+        let card_h = (bot_edge - top_edge).min(380.0);
+        let center_y = f32::midpoint(top_edge, bot_edge);
+        let card_rect =
+            Rect::from_center_size(pos2(safe.center().x, center_y), vec2(card_w, card_h));
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+            theme::sheet_glass_frame(20, Margin::symmetric(20, 18)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    let (emblem_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(80.0), Sense::hover());
+                    paint_otoscope_emblem(
+                        ui.painter(),
+                        emblem_rect.center(),
+                        32.0,
+                        pulse_t,
+                        true,
+                        self.logo_tex.as_ref(),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("Connecting to {}", self.connected_addr))
+                            .strong()
+                            .size(16.5)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+
+                    // 3-step live progress pills
+                    let has_info = self.board_info.is_some();
+                    ui.horizontal(|ui| {
+                        let pad = ((ui.available_width() - 220.0) * 0.5).max(0.0);
+                        ui.add_space(pad);
+                        badge_pill(ui, "1. Link", Tone::Success, 1.0);
+                        badge_pill(
+                            ui,
+                            "2. Handshake",
+                            if has_info {
+                                Tone::Success
+                            } else {
+                                Tone::Accent
+                            },
+                            1.0,
+                        );
+                        badge_pill(
+                            ui,
+                            "3. Video",
+                            if has_info {
+                                Tone::Accent
+                            } else {
+                                Tone::Neutral
+                            },
+                            1.0,
+                        );
+                    });
+
+                    if !self.wifi_status_line.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(&self.wifi_status_line)
+                                .size(11.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+                });
+
+                ui.add_space(10.0);
+                // Compact dark diagnostic trace
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(9, 13, 20))
+                    .corner_radius(CornerRadius::same(10))
+                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        for line in self.logs.iter().rev().take(4).rev() {
+                            let col = log_line_color(line);
+                            ui.label(RichText::new(line).monospace().size(11.0).color(col));
+                        }
+                    });
+
+                ui.add_space(12.0);
+                if action_button(
+                    ui,
+                    Some(Icon::Close),
+                    "Cancel Connection",
+                    Tone::Danger,
+                    false,
+                    vec2(ui.available_width(), 36.0),
+                )
+                .clicked()
+                {
+                    self.disconnect();
+                }
+            });
+        });
+    }
+
+    // ── Floating Live Camera Dock ────────────────────────────────────────────
+
+    fn draw_floating_live_controls(&mut self, ui: &mut egui::Ui, opacity: f32) {
+        let mut interacted = false;
+        let wide_hud = ui.available_width() >= 470.0;
+
+        theme::hud_glass_frame(opacity, 18, Margin::symmetric(14, 11)).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+
+            // Row 1: Pro Camera Action Strip — [Tweezers]  [Shutter] [Record]  [L | R Ear]
+            let row_w = ui.available_width();
+            let side_w = ((row_w - 128.0) * 0.5).clamp(76.0, 145.0);
+            let compact_sides = side_w < 108.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                // Left: Tweezers quick actuator pill
+                let tw_open = self.tweezers == TweezerState::Open;
+                ui.allocate_ui_with_layout(
+                    vec2(side_w, 48.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let lbl = match (tw_open, compact_sides) {
+                            (true, true) => "Open",
+                            (false, true) => "Twz",
+                            (true, false) => "Twz Open",
+                            (false, false) => "Tweezers",
+                        };
+                        if action_button(
+                            ui,
+                            Some(Icon::Tweezers),
+                            lbl,
+                            if tw_open {
+                                Tone::Success
+                            } else {
+                                Tone::Neutral
+                            },
+                            false,
+                            vec2(side_w, 36.0),
+                        )
+                        .clicked()
+                        {
+                            let next = self.tweezers.toggled();
+                            self.tweezers = next;
+                            self.send_cmd(SessionCommand::SetTweezers(next));
+                            interacted = true;
+                        }
+                    },
+                );
+
+                // Center: Shutter + Record pair
+                let center_w = (row_w - side_w * 2.0 - 16.0).max(112.0);
+                ui.allocate_ui_with_layout(
+                    vec2(center_w, 48.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let pair_w = 48.0 + 12.0 + 44.0;
+                        let lead = ((center_w - pair_w) * 0.5).max(0.0);
+                        if lead > 0.0 {
+                            ui.add_space((lead - 12.0).max(0.0));
+                        }
+                        if shutter_button(ui, 48.0, opacity).clicked() {
+                            self.take_snapshot();
+                            interacted = true;
+                        }
+                        let rec = self.avi_writer.is_some();
+                        if record_button(ui, rec, 44.0, opacity).clicked() {
+                            self.toggle_recording();
+                            interacted = true;
+                        }
+                    },
+                );
+
+                // Right: L | R Ear mirror segmented toggle
+                ui.allocate_ui_with_layout(
+                    vec2(side_w, 48.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        let mut ear = self.mirror_ear;
+                        let opts = if compact_sides {
+                            [(true, "L"), (false, "R")]
+                        } else {
+                            [(true, "L Ear"), (false, "R Ear")]
+                        };
+                        if segmented_control(ui, "hud_ear_seg", &mut ear, &opts, 36.0, opacity) {
+                            self.mirror_ear = ear;
+                            interacted = true;
+                        }
+                    },
+                );
+            });
+
+            ui.add_space(8.0);
+
+            // Row 2: Precision LED & Zoom Sliders (side-by-side on wide, stacked on phones)
+            if wide_hud {
+                ui.columns(2, |cols| {
+                    interacted |= self.draw_led_precision_slider(&mut cols[0], "hud_led", opacity);
+                    interacted |=
+                        self.draw_zoom_precision_slider(&mut cols[1], "hud_zoom", opacity);
+                });
+            } else {
+                interacted |= self.draw_led_precision_slider(ui, "hud_led_m", opacity);
+                ui.add_space(2.0);
+                interacted |= self.draw_zoom_precision_slider(ui, "hud_zoom_m", opacity);
+            }
+
+            ui.add_space(8.0);
+
+            // Row 3: Balanced Quick Tool Chips + Disconnect icon on right
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if pill_chip(
+                    ui,
+                    Some(Icon::Gyro),
+                    "Gyro",
+                    self.gyro_stabilize,
+                    Tone::Accent,
+                    opacity,
+                )
+                .clicked()
+                {
+                    self.gyro_stabilize = !self.gyro_stabilize;
+                    interacted = true;
+                }
+
+                if pill_chip(
+                    ui,
+                    Some(Icon::CircleMask),
+                    "Lens Mask",
+                    self.circular_mask,
+                    Tone::Accent,
+                    opacity,
+                )
+                .clicked()
+                {
+                    self.circular_mask = !self.circular_mask;
+                    interacted = true;
+                }
+
+                if pill_chip(
+                    ui,
+                    Some(Icon::RotateCw),
+                    "+90°",
+                    false,
+                    Tone::Neutral,
+                    opacity,
+                )
+                .clicked()
+                {
+                    self.manual_angle_offset = (self.manual_angle_offset + 90.0) % 360.0;
+                    interacted = true;
+                }
+
+                if self.session.is_some() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(
+                            ui,
+                            Icon::Power,
+                            30.0,
+                            Tone::Danger,
+                            "Disconnect camera",
+                            opacity,
+                        )
+                        .clicked()
+                        {
+                            self.disconnect();
+                            interacted = true;
+                        }
+                    });
+                }
+            });
+        });
+
         if interacted {
             self.hud_last_activity = Instant::now();
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn draw_controls_tab(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::new()
-            .fill(FLOAT_BG)
-            .corner_radius(16.0)
-            .stroke(Stroke::new(1.0, FLOAT_BORDER))
-            .inner_margin(egui::Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
+    fn draw_led_precision_slider(&mut self, ui: &mut egui::Ui, id: &str, opacity: f32) -> bool {
+        let mut val = f32::from(self.brightness);
+        let text = format!("{}%", self.brightness);
+        let (resp, _) = precision_slider(
+            ui,
+            id,
+            Some(Icon::Sun),
+            None,
+            &mut val,
+            0.0..=100.0,
+            &text,
+            None,
+            opacity,
+        );
+        let mut interacted = false;
+        if resp.changed() {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let next = val.round().clamp(0.0, 100.0) as u8;
+            if next != self.brightness {
+                self.brightness = next;
+                self.send_cmd(SessionCommand::SetBrightness {
+                    value: next,
+                    commit: false,
+                });
+            }
+            interacted = true;
+        }
+        if resp.dragged() {
+            interacted = true;
+        }
+        if resp.drag_stopped() {
+            self.send_cmd(SessionCommand::SetBrightness {
+                value: self.brightness,
+                commit: true,
+            });
+            interacted = true;
+        }
+        interacted
+    }
+
+    fn draw_zoom_precision_slider(&mut self, ui: &mut egui::Ui, id: &str, opacity: f32) -> bool {
+        let text = format!("{:.2}x", self.zoom);
+        let reset_tip = (self.zoom > 1.01).then_some("Tap to reset to 1.00x");
+        let (resp, reset_clicked) = precision_slider(
+            ui,
+            id,
+            Some(Icon::Zoom),
+            None,
+            &mut self.zoom,
+            1.0..=4.0,
+            &text,
+            reset_tip,
+            opacity,
+        );
+        if reset_clicked && self.zoom > 1.01 {
+            self.zoom = 1.0;
+            return true;
+        }
+        resp.changed() || resp.dragged()
+    }
+
+    // ── Floating Controls Sheet / Drawer ─────────────────────────────────────
+
+    fn draw_controls_tab(&mut self, ui: &mut egui::Ui, is_bottom_sheet: bool) {
+        theme::sheet_glass_frame(18, Margin::symmetric(14, 12)).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+
+            // Mobile bottom-sheet grab handle
+            if is_bottom_sheet {
+                let (h_rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+                let bar = Rect::from_center_size(h_rect.center(), vec2(38.0, 4.0));
+                ui.painter()
+                    .rect_filled(bar, CornerRadius::same(2), theme::BORDER_HIGHLIGHT);
+                ui.add_space(4.0);
+            }
+
+            // Sheet Header
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(
-                        RichText::new("Live Controls")
+                        RichText::new("Camera Controls")
                             .strong()
                             .size(16.0)
-                            .color(Color32::WHITE),
+                            .color(theme::TEXT_PRIMARY),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(RichText::new("Close ×").strong()).clicked() {
-                            self.tab = Tab::Live;
-                            self.touch_hud();
-                        }
-                    });
+                    let sub = if self.session.is_some() {
+                        format!("Live adjustments • {}", self.active_model_label())
+                    } else {
+                        "Preview & hardware parameters".to_string()
+                    };
+                    ui.label(RichText::new(sub).size(11.5).color(theme::TEXT_MUTED));
                 });
-                ui.add_space(4.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(ui, Icon::Close, 30.0, Tone::Neutral, "Close (Esc)", 1.0)
+                        .clicked()
+                    {
+                        self.tab = Tab::Live;
+                        self.touch_hud();
+                    }
+                });
+            });
+            ui.add_space(10.0);
 
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        // 1. Optics, Lighting & Real-Time View (always at top for immediate feedback)
-                        egui::CollapsingHeader::new("Optics, Lighting & View")
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label("LED:");
-                                    let mut b = self.brightness;
-                                    let r = ui.add(
-                                        egui::Slider::new(&mut b, 0..=100)
-                                            .suffix("%")
-                                            .clamping(egui::SliderClamping::Always),
-                                    );
-                                    if r.changed() {
-                                        self.brightness = b;
-                                        self.send_cmd(SessionCommand::SetBrightness {
-                                            value: b,
-                                            commit: false,
-                                        });
-                                    }
-                                    if r.drag_stopped() {
-                                        self.send_cmd(SessionCommand::SetBrightness {
-                                            value: self.brightness,
-                                            commit: true,
-                                        });
-                                    }
-                                    if ui.button("Read").clicked() {
-                                        self.send_cmd(SessionCommand::QueryBrightness);
-                                    }
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+
+                    // 1. Optics, Lighting & View
+                    accordion_card(
+                        ui,
+                        "ctrl_optics",
+                        Icon::Sun,
+                        "Optics, Lighting & View",
+                        Some(&format!("{}%", self.brightness)),
+                        true,
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+
+                            // LED Brightness slider + Read icon button
+                            ui.horizontal(|ui| {
+                                let slider_w = (ui.available_width() - 36.0).max(120.0);
+                                ui.allocate_ui(vec2(slider_w, 28.0), |ui| {
+                                    self.draw_led_precision_slider(ui, "ctrl_led", 1.0);
                                 });
+                                if icon_button(
+                                    ui,
+                                    Icon::Refresh,
+                                    28.0,
+                                    Tone::Neutral,
+                                    "Query camera LED brightness",
+                                    1.0,
+                                )
+                                .clicked()
+                                {
+                                    self.send_cmd(SessionCommand::QueryBrightness);
+                                }
+                            });
 
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new("LED ON").fill(if self.led_on {
-                                                SUCCESS
-                                            } else {
-                                                Color32::from_rgb(38, 44, 58)
-                                            }),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.led_on = true;
-                                        self.send_cmd(SessionCommand::TriggerLed(0, 1));
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::Button::new("LED OFF").fill(if self.led_on {
-                                                Color32::from_rgb(38, 44, 58)
-                                            } else {
-                                                DANGER
-                                            }),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.led_on = false;
-                                        self.send_cmd(SessionCommand::TriggerLed(0, 0));
-                                    }
-                                    ui.separator();
-                                    ui.label("Effect:");
-                                    let mut eff = self.camera_effect;
-                                    if ui.add(egui::Slider::new(&mut eff, 0..=5)).changed() {
-                                        self.camera_effect = eff;
-                                        self.send_cmd(SessionCommand::SetCameraEffect(eff));
-                                    }
-                                });
+                            // LED Power segmented control
+                            let mut led = self.led_on;
+                            if segmented_control(
+                                ui,
+                                "ctrl_led_pwr",
+                                &mut led,
+                                &[(true, "LED On"), (false, "LED Off")],
+                                32.0,
+                                1.0,
+                            ) {
+                                self.led_on = led;
+                                self.send_cmd(SessionCommand::TriggerLed(0, u8::from(led)));
+                            }
 
-                                ui.horizontal(|ui| {
-                                    ui.label("Zoom:");
-                                    ui.add(
-                                        egui::Slider::new(&mut self.zoom, 1.0..=4.0).suffix("x"),
+                            // Camera Effect slider
+                            let mut eff = f32::from(self.camera_effect);
+                            let eff_text = format!("#{}", self.camera_effect);
+                            let (eff_resp, _) = precision_slider(
+                                ui,
+                                "ctrl_eff",
+                                None,
+                                Some("Effect"),
+                                &mut eff,
+                                0.0..=5.0,
+                                &eff_text,
+                                None,
+                                1.0,
+                            );
+                            if eff_resp.changed() {
+                                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                                let next = eff.round().clamp(0.0, 5.0) as u8;
+                                if next != self.camera_effect {
+                                    self.camera_effect = next;
+                                    self.send_cmd(SessionCommand::SetCameraEffect(next));
+                                }
+                            }
+
+                            // Zoom precision slider
+                            self.draw_zoom_precision_slider(ui, "ctrl_zoom", 1.0);
+
+                            // Rotation precision slider + +90 deg button
+                            ui.horizontal(|ui| {
+                                let slider_w = (ui.available_width() - 36.0).max(120.0);
+                                ui.allocate_ui(vec2(slider_w, 28.0), |ui| {
+                                    let rot_text = format!("{:.0}°", self.manual_angle_offset);
+                                    let reset_tip = (self.manual_angle_offset.abs() > 0.1)
+                                        .then_some("Tap to reset to 0°");
+                                    let (_, reset) = precision_slider(
+                                        ui,
+                                        "ctrl_rot",
+                                        Some(Icon::RotateCw),
+                                        None,
+                                        &mut self.manual_angle_offset,
+                                        -180.0..=180.0,
+                                        &rot_text,
+                                        reset_tip,
+                                        1.0,
                                     );
-                                    if self.zoom > 1.01 && ui.button("1x").clicked() {
-                                        self.zoom = 1.0;
-                                    }
-                                });
-
-                                ui.horizontal(|ui| {
-                                    ui.label("Rotate:");
-                                    ui.add(
-                                        egui::Slider::new(
-                                            &mut self.manual_angle_offset,
-                                            -180.0..=180.0,
-                                        )
-                                        .suffix("°"),
-                                    );
-                                    if ui.button("+90°").clicked() {
-                                        self.manual_angle_offset =
-                                            ((self.manual_angle_offset + 90.0 + 180.0)
-                                                .rem_euclid(360.0))
-                                                - 180.0;
-                                    }
-                                    if self.manual_angle_offset.abs() > 0.1
-                                        && ui.button("0°").clicked()
-                                    {
+                                    if reset {
                                         self.manual_angle_offset = 0.0;
                                     }
                                 });
-
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.toggle_value(&mut self.gyro_stabilize, "Gyro Lock");
-                                    ui.toggle_value(&mut self.mirror_ear, "Left Ear Mirror");
-                                    ui.toggle_value(&mut self.circular_mask, "Circle Mask");
-                                });
-                            });
-
-                        // 2. Tweezers
-                        egui::CollapsingHeader::new("Tweezers Actuator (HF 66 40 / ML 0x1054)")
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(format!("State: {:?}", self.tweezers));
-                                    if ui.button("Open").clicked() {
-                                        self.tweezers = TweezerState::Open;
-                                        self.send_cmd(SessionCommand::SetTweezers(
-                                            TweezerState::Open,
-                                        ));
-                                    }
-                                    if ui.button("Close").clicked() {
-                                        self.tweezers = TweezerState::Closed;
-                                        self.send_cmd(SessionCommand::SetTweezers(
-                                            TweezerState::Closed,
-                                        ));
-                                    }
-                                    if ui.button("Query").clicked() {
-                                        self.send_cmd(SessionCommand::QueryTweezers);
-                                    }
-                                });
-                            });
-
-                        // 3. Tooth Cleaner & Oral Care
-                        egui::CollapsingHeader::new("Oral Care, Motor & Disinfection")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("ML 4-Channel Tooth-Clean LEDs (0x101C/0x101D)")
-                                        .strong(),
-                                );
-                                let mut leds = self.tooth_leds;
-                                let mut changed = false;
-                                changed |= ui
-                                    .add(
-                                        egui::Slider::new(&mut leds.camera, 0..=255).text("Camera"),
-                                    )
-                                    .changed();
-                                changed |= ui
-                                    .add(egui::Slider::new(&mut leds.blue, 0..=255).text("Blue"))
-                                    .changed();
-                                changed |= ui
-                                    .add(egui::Slider::new(&mut leds.white, 0..=255).text("White"))
-                                    .changed();
-                                changed |= ui
-                                    .add(
-                                        egui::Slider::new(&mut leds.warm_blue, 0..=255)
-                                            .text("Warm/WB"),
-                                    )
-                                    .changed();
-                                ui.horizontal(|ui| {
-                                    if changed || ui.button("Apply LEDs").clicked() {
-                                        self.tooth_leds = leds;
-                                        self.send_cmd(SessionCommand::SetToothCleanLed(leds));
-                                    }
-                                    if ui.button("Read LEDs").clicked() {
-                                        self.send_cmd(SessionCommand::QueryToothCleanLed);
-                                    }
-                                });
-
-                                ui.separator();
-                                ui.horizontal(|ui| {
-                                    ui.label("Ultrasonic:");
-                                    let mut ut = self.ut_level;
-                                    if ui.add(egui::Slider::new(&mut ut, 0..=5)).changed() {
-                                        self.ut_level = ut;
-                                        self.send_cmd(SessionCommand::SetUtLevel(ut));
-                                    }
-                                    if ui.button("Query").clicked() {
-                                        self.send_cmd(SessionCommand::QueryUtLevel);
-                                    }
-                                });
-
-                                ui.horizontal(|ui| {
-                                    ui.label("Motor Speed:");
-                                    let mut spd = self.motor_speed;
-                                    if ui.add(egui::Slider::new(&mut spd, 0..=100)).changed() {
-                                        self.motor_speed = spd;
-                                        self.send_cmd(SessionCommand::SetMotorSpeed(spd));
-                                    }
-                                });
-
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui
-                                        .checkbox(&mut self.disinf_on, "UV Disinfection (66 55)")
-                                        .changed()
-                                    {
-                                        self.send_cmd(SessionCommand::SetDisinfection(
-                                            self.disinf_on,
-                                        ));
-                                    }
-                                    if ui
-                                        .checkbox(
-                                            &mut self.magneto_on,
-                                            "Magnetometer Check (66 56)",
-                                        )
-                                        .changed()
-                                    {
-                                        self.send_cmd(SessionCommand::SetMagnetoCheck(
-                                            self.magneto_on,
-                                        ));
-                                    }
-                                });
-
-                                ui.horizontal(|ui| {
-                                    ui.label("E-Brush:");
-                                    ui.text_edit_singleline(&mut self.ebrush_input);
-                                    if ui.button("Send").clicked() {
-                                        let data = self.ebrush_input.clone();
-                                        self.send_cmd(SessionCommand::TriggerEBrush(data));
-                                    }
-                                });
-                            });
-
-                        // 4. W30 Controls
-                        egui::CollapsingHeader::new("W30 Device Controls (66 72 / 66 73)")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label("Mode (66 72 AA):");
-                                    let mut m = self.w30_mode;
-                                    if ui.add(egui::Slider::new(&mut m, 0..=5)).changed() {
-                                        self.w30_mode = m;
-                                        self.send_cmd(SessionCommand::W30ChangeMode(m));
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Power (66 72 A3):");
-                                    let mut p = self.w30_power;
-                                    if ui.add(egui::Slider::new(&mut p, 0..=5)).changed() {
-                                        self.w30_power = p;
-                                        self.send_cmd(SessionCommand::W30ChangePower(p));
-                                    }
-                                });
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui.button("Mach Stop/Alt").clicked() {
-                                        self.send_cmd(SessionCommand::W30ChangeMach(0xAB, 0));
-                                    }
-                                    if ui.button("Query 16B Status").clicked() {
-                                        self.send_cmd(SessionCommand::W30QueryInfo);
-                                    }
-                                });
-                                if let Some(st) = &self.w30_status {
-                                    ui.monospace(format!("W30 Status: {:02X?}", st.bytes));
+                                if icon_button(
+                                    ui,
+                                    Icon::RotateCw,
+                                    28.0,
+                                    Tone::Neutral,
+                                    "Rotate +90°",
+                                    1.0,
+                                )
+                                .clicked()
+                                {
+                                    self.manual_angle_offset =
+                                        ((self.manual_angle_offset + 90.0 + 180.0)
+                                            .rem_euclid(360.0))
+                                            - 180.0;
                                 }
                             });
 
-                        // 5. Identified Hardware & Capabilities
-                        if self.board_info.is_some() || self.remote_version.is_some() {
-                            let spec =
-                                identify_model(self.board_info.as_ref(), self.remote_version);
-                            let name = spec.map_or_else(
-                                || {
-                                    self.board_info
+                            ui.add_space(2.0);
+                            toggle_switch_row(ui, "Gyro Stabilization", &mut self.gyro_stabilize);
+                            toggle_switch_row(ui, "Left Ear Mirror", &mut self.mirror_ear);
+                            toggle_switch_row(ui, "Circular Lens Mask", &mut self.circular_mask);
+                        },
+                    );
+
+                    // 2. Tweezers Actuator
+                    let tw_badge = match self.tweezers {
+                        TweezerState::Open => "Open",
+                        TweezerState::Closed => "Closed",
+                    };
+                    accordion_card(
+                        ui,
+                        "ctrl_tweezers",
+                        Icon::Tweezers,
+                        "Tweezers Actuator",
+                        Some(tw_badge),
+                        true,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                let seg_w = (ui.available_width() - 36.0).max(120.0);
+                                ui.allocate_ui(vec2(seg_w, 34.0), |ui| {
+                                    let mut tw = self.tweezers;
+                                    if segmented_control(
+                                        ui,
+                                        "ctrl_twz_seg",
+                                        &mut tw,
+                                        &[
+                                            (TweezerState::Open, "Open"),
+                                            (TweezerState::Closed, "Closed"),
+                                        ],
+                                        34.0,
+                                        1.0,
+                                    ) {
+                                        self.tweezers = tw;
+                                        self.send_cmd(SessionCommand::SetTweezers(tw));
+                                    }
+                                });
+                                if icon_button(
+                                    ui,
+                                    Icon::Refresh,
+                                    32.0,
+                                    Tone::Neutral,
+                                    "Query actuator state",
+                                    1.0,
+                                )
+                                .clicked()
+                                {
+                                    self.send_cmd(SessionCommand::QueryTweezers);
+                                }
+                            });
+                        },
+                    );
+
+                    // 3. Hardware & Capabilities Spec Card
+                    if self.board_info.is_some() || self.remote_version.is_some() {
+                        let spec = identify_model(self.board_info.as_ref(), self.remote_version);
+                        let name = self.active_model_label();
+                        let tier_badge = spec.map(|m| m.sensor_tier_label());
+                        accordion_card(
+                            ui,
+                            "ctrl_hw",
+                            Icon::Cpu,
+                            &format!("Hardware — {name}"),
+                            tier_badge,
+                            false,
+                            |ui| {
+                                let soc = self
+                                    .board_info
+                                    .as_ref()
+                                    .and_then(|b| b.soc.as_deref())
+                                    .unwrap_or("—");
+                                let fw = self
+                                    .board_info
+                                    .as_ref()
+                                    .and_then(|b| b.firmware.as_deref())
+                                    .unwrap_or("—");
+                                let hw = self
+                                    .board_info
+                                    .as_ref()
+                                    .and_then(|b| b.hardware.as_deref())
+                                    .unwrap_or("—");
+                                let wifi5 = self
+                                    .board_info
+                                    .as_ref()
+                                    .is_some_and(BoardInfo::supports_wifi_5g);
+                                let cat = spec.map_or("Otoscope", |m| m.category.label());
+                                let pid = spec.map_or_else(
+                                    || "—".to_string(),
+                                    |m| format!("#{}", m.product_id),
+                                );
+
+                                ui.columns(2, |cols| {
+                                    spec_tile(&mut cols[0], "Product ID", &pid);
+                                    spec_tile(&mut cols[1], "Category", cat);
+                                });
+                                ui.add_space(6.0);
+                                ui.columns(2, |cols| {
+                                    spec_tile(&mut cols[0], "SoC", soc);
+                                    spec_tile(&mut cols[1], "Firmware", fw);
+                                });
+                                ui.add_space(6.0);
+                                ui.columns(2, |cols| {
+                                    spec_tile(&mut cols[0], "Hardware", hw);
+                                    spec_tile(
+                                        &mut cols[1],
+                                        "5 GHz Wi-Fi",
+                                        if wifi5 { "Supported" } else { "2.4 GHz Only" },
+                                    );
+                                });
+
+                                if let Some(m) = spec {
+                                    let mut caps = Vec::new();
+                                    if let Some(fam) = self.connected_family
+                                        && m.can_adjust_light(fam, self.board_info.as_ref())
+                                    {
+                                        caps.push("LED Dimming");
+                                    }
+                                    if m.has_tweezers {
+                                        caps.push("Tweezers");
+                                    }
+                                    if m.should_crop_circle(self.board_info.as_ref()) {
+                                        caps.push("Circular Crop");
+                                    }
+                                    if m.encrypted_ap {
+                                        caps.push("WPA2 AP");
+                                    }
+                                    if self
+                                        .board_info
                                         .as_ref()
-                                        .map_or("Unknown Model", BoardInfo::display_model)
-                                },
-                                |m| m.canonical_name,
+                                        .and_then(|b| b.float_angle)
+                                        .unwrap_or(false)
+                                    {
+                                        caps.push("Float Gyro");
+                                    }
+                                    if !caps.is_empty() {
+                                        ui.add_space(8.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            for cap in caps {
+                                                badge_pill(ui, cap, Tone::Success, 1.0);
+                                            }
+                                        });
+                                    }
+                                }
+                            },
+                        );
+                    }
+
+                    // 4. Oral Care, Motor & Disinfection
+                    accordion_card(
+                        ui,
+                        "ctrl_oral",
+                        Icon::Sliders,
+                        "Oral Care, Motor & UV",
+                        None,
+                        false,
+                        |ui| {
+                            ui.label(
+                                RichText::new("ML 4-Channel Tooth-Clean LEDs")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(theme::TEXT_SECONDARY),
                             );
-                            let mut header = format!("Hardware Info ({name})");
-                            if let Some(m) = spec {
-                                let _ = write!(header, " — {}", m.sensor_tier_label());
+                            let mut leds = self.tooth_leds;
+                            let mut changed = false;
+
+                            let ch = |ui: &mut egui::Ui, id: &str, name: &str, v: &mut u8| {
+                                let mut f = f32::from(*v);
+                                let txt = format!("{v}");
+                                let (r, _) = precision_slider(
+                                    ui,
+                                    id,
+                                    None,
+                                    Some(name),
+                                    &mut f,
+                                    0.0..=255.0,
+                                    &txt,
+                                    None,
+                                    1.0,
+                                );
+                                if r.changed() {
+                                    #[allow(
+                                        clippy::cast_possible_truncation,
+                                        clippy::cast_sign_loss
+                                    )]
+                                    let next = f.round().clamp(0.0, 255.0) as u8;
+                                    if next != *v {
+                                        *v = next;
+                                        return true;
+                                    }
+                                }
+                                false
+                            };
+                            changed |= ch(ui, "tc_cam", "Camera", &mut leds.camera);
+                            changed |= ch(ui, "tc_blu", "Blue", &mut leds.blue);
+                            changed |= ch(ui, "tc_wht", "White", &mut leds.white);
+                            changed |= ch(ui, "tc_wrm", "Warm", &mut leds.warm_blue);
+                            if changed {
+                                self.tooth_leds = leds;
+                                self.send_cmd(SessionCommand::SetToothCleanLed(leds));
                             }
-                            egui::CollapsingHeader::new(header)
-                                .default_open(false)
+                            ui.horizontal(|ui| {
+                                if action_button(
+                                    ui,
+                                    Some(Icon::Check),
+                                    "Apply LEDs",
+                                    Tone::Accent,
+                                    false,
+                                    vec2(108.0, 32.0),
+                                )
+                                .clicked()
+                                {
+                                    self.send_cmd(SessionCommand::SetToothCleanLed(
+                                        self.tooth_leds,
+                                    ));
+                                }
+                                if action_button(
+                                    ui,
+                                    Some(Icon::Refresh),
+                                    "Read",
+                                    Tone::Neutral,
+                                    false,
+                                    vec2(82.0, 32.0),
+                                )
+                                .clicked()
+                                {
+                                    self.send_cmd(SessionCommand::QueryToothCleanLed);
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            // Ultrasonic level
+                            ui.horizontal(|ui| {
+                                let slider_w = (ui.available_width() - 36.0).max(120.0);
+                                ui.allocate_ui(vec2(slider_w, 28.0), |ui| {
+                                    #[allow(clippy::cast_precision_loss)]
+                                    let mut ut = self.ut_level as f32;
+                                    let txt = format!("Lv {}", self.ut_level);
+                                    let (r, _) = precision_slider(
+                                        ui,
+                                        "ctrl_ut",
+                                        None,
+                                        Some("Ultrasonic"),
+                                        &mut ut,
+                                        0.0..=5.0,
+                                        &txt,
+                                        None,
+                                        1.0,
+                                    );
+                                    if r.changed() {
+                                        #[allow(
+                                            clippy::cast_possible_truncation,
+                                            clippy::cast_sign_loss
+                                        )]
+                                        let next = ut.round().clamp(0.0, 5.0) as u32;
+                                        if next != self.ut_level {
+                                            self.ut_level = next;
+                                            self.send_cmd(SessionCommand::SetUtLevel(next));
+                                        }
+                                    }
+                                });
+                                if icon_button(
+                                    ui,
+                                    Icon::Refresh,
+                                    28.0,
+                                    Tone::Neutral,
+                                    "Query ultrasonic level",
+                                    1.0,
+                                )
+                                .clicked()
+                                {
+                                    self.send_cmd(SessionCommand::QueryUtLevel);
+                                }
+                            });
+
+                            // Motor speed
+                            let mut spd = f32::from(self.motor_speed);
+                            let spd_txt = format!("{}%", self.motor_speed);
+                            let (spd_r, _) = precision_slider(
+                                ui,
+                                "ctrl_motor",
+                                None,
+                                Some("Motor"),
+                                &mut spd,
+                                0.0..=100.0,
+                                &spd_txt,
+                                None,
+                                1.0,
+                            );
+                            if spd_r.changed() {
+                                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                                let next = spd.round().clamp(0.0, 100.0) as u8;
+                                if next != self.motor_speed {
+                                    self.motor_speed = next;
+                                    self.send_cmd(SessionCommand::SetMotorSpeed(next));
+                                }
+                            }
+
+                            if toggle_switch_row(ui, "UV Disinfection (66 55)", &mut self.disinf_on)
+                                .changed()
+                            {
+                                self.send_cmd(SessionCommand::SetDisinfection(self.disinf_on));
+                            }
+                            if toggle_switch_row(
+                                ui,
+                                "Magnetometer Check (66 56)",
+                                &mut self.magneto_on,
+                            )
+                            .changed()
+                            {
+                                self.send_cmd(SessionCommand::SetMagnetoCheck(self.magneto_on));
+                            }
+
+                            ui.horizontal(|ui| {
+                                let w = (ui.available_width() - 78.0).max(80.0);
+                                ui.add_sized(
+                                    vec2(w, 32.0),
+                                    styled_text_input(
+                                        &mut self.ebrush_input,
+                                        "E-Brush payload",
+                                        false,
+                                    ),
+                                );
+                                if action_button(
+                                    ui,
+                                    None,
+                                    "Send",
+                                    Tone::Accent,
+                                    false,
+                                    vec2(68.0, 32.0),
+                                )
+                                .clicked()
+                                {
+                                    let data = self.ebrush_input.clone();
+                                    self.send_cmd(SessionCommand::TriggerEBrush(data));
+                                }
+                            });
+                        },
+                    );
+
+                    // 5. W30 Controls
+                    accordion_card(
+                        ui,
+                        "ctrl_w30",
+                        Icon::Wrench,
+                        "W30 Device Controls",
+                        None,
+                        false,
+                        |ui| {
+                            let mut m = f32::from(self.w30_mode);
+                            let m_txt = format!("M{}", self.w30_mode);
+                            if precision_slider(
+                                ui,
+                                "ctrl_w30_mode",
+                                None,
+                                Some("Mode"),
+                                &mut m,
+                                0.0..=5.0,
+                                &m_txt,
+                                None,
+                                1.0,
+                            )
+                            .0
+                            .changed()
+                            {
+                                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                                let next = m.round().clamp(0.0, 5.0) as u8;
+                                if next != self.w30_mode {
+                                    self.w30_mode = next;
+                                    self.send_cmd(SessionCommand::W30ChangeMode(next));
+                                }
+                            }
+
+                            let mut p = f32::from(self.w30_power);
+                            let p_txt = format!("P{}", self.w30_power);
+                            if precision_slider(
+                                ui,
+                                "ctrl_w30_pwr",
+                                None,
+                                Some("Power"),
+                                &mut p,
+                                0.0..=5.0,
+                                &p_txt,
+                                None,
+                                1.0,
+                            )
+                            .0
+                            .changed()
+                            {
+                                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                                let next = p.round().clamp(0.0, 5.0) as u8;
+                                if next != self.w30_power {
+                                    self.w30_power = next;
+                                    self.send_cmd(SessionCommand::W30ChangePower(next));
+                                }
+                            }
+
+                            ui.horizontal_wrapped(|ui| {
+                                if action_button(
+                                    ui,
+                                    None,
+                                    "Mach Stop/Alt",
+                                    Tone::Neutral,
+                                    false,
+                                    vec2(115.0, 32.0),
+                                )
+                                .clicked()
+                                {
+                                    self.send_cmd(SessionCommand::W30ChangeMach(0xAB, 0));
+                                }
+                                if action_button(
+                                    ui,
+                                    Some(Icon::Refresh),
+                                    "Query Status",
+                                    Tone::Neutral,
+                                    false,
+                                    vec2(115.0, 32.0),
+                                )
+                                .clicked()
+                                {
+                                    self.send_cmd(SessionCommand::W30QueryInfo);
+                                }
+                            });
+                            if let Some(st) = &self.w30_status {
+                                ui.label(
+                                    RichText::new(format!("Status: {:02X?}", st.bytes))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                            }
+                        },
+                    );
+
+                    // 6. Telemetry, Factory Modes & Power
+                    accordion_card(
+                        ui,
+                        "ctrl_sys",
+                        Icon::Power,
+                        "Telemetry, Diagnostics & Power",
+                        None,
+                        false,
+                        |ui| {
+                            if let Some(s) = &self.sensor_telemetry {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "UDP 58098: angle={}°  aux={:?}  extra={}",
+                                        s.angle_deg, s.aux, s.extra
+                                    ))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(theme::ACCENT_BRIGHT),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("No UDP 58098 sensor packets received yet.")
+                                        .size(12.0)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            }
+                            if let Some(k) = &self.last_remote_key {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "ML Remote Key: key={}  count={}",
+                                        k.key_val, k.press_count
+                                    ))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(theme::TEXT_SECONDARY),
+                                );
+                            }
+                            if let Some(v) = self.remote_version {
+                                ui.label(
+                                    RichText::new(format!("ML Firmware Version: {v}"))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                            }
+
+                            ui.add_space(4.0);
+                            if toggle_switch_row(ui, "ML Aging Mode (0x1058)", &mut self.aging_on)
+                                .changed()
+                            {
+                                self.send_cmd(SessionCommand::SetAging(self.aging_on));
+                            }
+
+                            ui.horizontal_wrapped(|ui| {
+                                if action_button(
+                                    ui,
+                                    None,
+                                    "HF Reliability ON",
+                                    Tone::Neutral,
+                                    false,
+                                    vec2(128.0, 32.0),
+                                )
+                                .clicked()
+                                {
+                                    self.send_cmd(SessionCommand::TriggerReliability(1));
+                                }
+                                if action_button(
+                                    ui,
+                                    None,
+                                    "HF Reliability OFF",
+                                    Tone::Neutral,
+                                    false,
+                                    vec2(128.0, 32.0),
+                                )
+                                .clicked()
+                                {
+                                    self.send_cmd(SessionCommand::TriggerReliability(0));
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if action_button(
+                                    ui,
+                                    Some(Icon::Refresh),
+                                    "HF Reboot",
+                                    Tone::Warn,
+                                    false,
+                                    vec2(104.0, 34.0),
+                                )
+                                .clicked()
+                                {
+                                    self.send_cmd(SessionCommand::Reboot);
+                                }
+                                if action_button(
+                                    ui,
+                                    Some(Icon::Power),
+                                    "ML Power Off",
+                                    Tone::Warn,
+                                    false,
+                                    vec2(114.0, 34.0),
+                                )
+                                .clicked()
+                                {
+                                    self.send_cmd(SessionCommand::PowerOff);
+                                }
+                                if action_button(
+                                    ui,
+                                    Some(Icon::Trash),
+                                    "Factory Reset",
+                                    Tone::Danger,
+                                    false,
+                                    vec2(116.0, 34.0),
+                                )
+                                .clicked()
+                                {
+                                    self.send_cmd(SessionCommand::ResetDefault);
+                                }
+                            });
+                        },
+                    );
+                });
+        });
+    }
+
+    // ── Connect, Discovery & Provisioning Tab ────────────────────────────────
+
+    fn draw_connect_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let avail_w = ui.available_width();
+                let content_w = (avail_w - 28.0).clamp(280.0, 680.0);
+                let side_pad = ((avail_w - content_w) * 0.5).max(14.0);
+
+                egui::Frame::new()
+                    .inner_margin(Margin {
+                        left: cast_i8(side_pad),
+                        right: cast_i8(side_pad),
+                        top: 14,
+                        bottom: 18,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_max_width(content_w);
+                        ui.spacing_mut().item_spacing.y = 12.0;
+
+                        // Page Header + Primary Scan CTA
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    RichText::new("Camera Connections")
+                                        .strong()
+                                        .size(20.0)
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    RichText::new("Discover HF & ML cameras or configure Wi-Fi")
+                                        .size(12.5)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            });
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if self.session.is_some()
+                                    && action_button(
+                                        ui,
+                                        Some(Icon::Power),
+                                        "Disconnect",
+                                        Tone::Danger,
+                                        false,
+                                        vec2(106.0, 36.0),
+                                    )
+                                    .clicked()
+                                {
+                                    self.disconnect();
+                                }
+                                let scan_lbl = if self.scan_in_progress {
+                                    "Scanning..."
+                                } else {
+                                    "Scan"
+                                };
+                                ui.add_enabled_ui(!self.scan_in_progress, |ui| {
+                                    if action_button(
+                                        ui,
+                                        Some(Icon::Scan),
+                                        scan_lbl,
+                                        Tone::Accent,
+                                        true,
+                                        vec2(96.0, 36.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.start_active_scan(ctx, false);
+                                    }
+                                });
+                            });
+                        });
+
+                        // Android App-Only Camera Wi-Fi Card
+                        #[cfg(target_os = "android")]
+                        if self.android.is_some() {
+                            egui::Frame::new()
+                                .fill(Color32::from_rgb(16, 29, 34))
+                                .corner_radius(CornerRadius::same(14))
+                                .stroke(Stroke::new(1.0, theme::SUCCESS_BORDER))
+                                .inner_margin(Margin::symmetric(14, 12))
                                 .show(ui, |ui| {
-                                    if let Some(m) = spec {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 8.0;
+                                    ui.horizontal(|ui| {
+                                        let (ic_r, _) =
+                                            ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                        paint_icon(ui.painter(), ic_r, Icon::Wifi, theme::SUCCESS);
                                         ui.label(
-                                            RichText::new(format!(
-                                                "{} (ID {}, {}, {})",
-                                                m.canonical_name,
-                                                m.product_id,
-                                                m.sensor_tier_label(),
-                                                m.category.label()
-                                            ))
-                                            .strong()
-                                            .color(ACCENT),
+                                            RichText::new("App-Only Camera Wi-Fi")
+                                                .strong()
+                                                .size(14.5)
+                                                .color(theme::TEXT_PRIMARY),
                                         );
-                                    }
-                                    if let Some(b) = &self.board_info {
-                                        let soc = b.soc.as_deref().unwrap_or("?");
-                                        let fw = b.firmware.as_deref().unwrap_or("?");
-                                        let hw = b.hardware.as_deref().unwrap_or("?");
+                                        badge_pill(ui, "Dual-STA Safe", Tone::Success, 1.0);
+                                    });
+                                    ui.label(
+                                        RichText::new(
+                                            "Connects only bebird-rs to the camera SoftAP while keeping your phone's main internet active.",
+                                        )
+                                        .size(12.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.label(
-                                            RichText::new(format!(
-                                                "SoC: {soc} | FW: {fw} | HW: {hw} | FloatAngle: {} | 5G: {}",
-                                                b.float_angle.unwrap_or(false),
-                                                b.supports_wifi_5g()
-                                            ))
-                                            .small()
-                                            .color(Color32::LIGHT_GRAY),
+                                            RichText::new("Preset:")
+                                                .size(12.0)
+                                                .color(theme::TEXT_MUTED),
                                         );
+                                        for preset in ["bebird", "Bebird", "BEBIRD", "xlife"] {
+                                            if pill_chip(
+                                                ui,
+                                                None,
+                                                preset,
+                                                self.p2p_ssid_prefix == preset,
+                                                Tone::Success,
+                                                1.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.p2p_ssid_prefix = preset.into();
+                                                self.p2p_exact_ssid = false;
+                                            }
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        let w = (ui.available_width() - 96.0).max(100.0);
+                                        ui.add_sized(
+                                            vec2(w, 34.0),
+                                            styled_text_input(
+                                                &mut self.p2p_ssid_prefix,
+                                                "SSID prefix",
+                                                false,
+                                            ),
+                                        );
+                                        ui.label(
+                                            RichText::new("Exact")
+                                                .size(12.0)
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                        toggle_switch(ui, &mut self.p2p_exact_ssid);
+                                    });
+                                    ui.add_sized(
+                                        vec2(ui.available_width(), 34.0),
+                                        styled_text_input(
+                                            &mut self.p2p_passphrase,
+                                            "WPA2 password (optional)",
+                                            true,
+                                        ),
+                                    );
+                                    if action_button(
+                                        ui,
+                                        Some(Icon::Wifi),
+                                        "Connect Camera Wi-Fi",
+                                        Tone::Success,
+                                        true,
+                                        vec2(ui.available_width(), 40.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.request_app_only_camera_wifi();
                                     }
-                                    if let Some(m) = spec {
-                                        let mut caps = Vec::new();
-                                        if let Some(fam) = self.connected_family
-                                            && m.can_adjust_light(fam, self.board_info.as_ref())
+                                    ui.horizontal_wrapped(|ui| {
+                                        if action_button(
+                                            ui,
+                                            None,
+                                            "Release Link",
+                                            Tone::Neutral,
+                                            false,
+                                            vec2(104.0, 32.0),
+                                        )
+                                        .clicked()
                                         {
-                                            caps.push("LED Dimming");
+                                            self.release_app_only_camera_wifi();
                                         }
-                                        if m.has_tweezers {
-                                            caps.push("Tweezers");
+                                        if action_button(
+                                            ui,
+                                            None,
+                                            "Bind Existing Wi-Fi",
+                                            Tone::Neutral,
+                                            false,
+                                            vec2(138.0, 32.0),
+                                        )
+                                        .clicked()
+                                        {
+                                            self.refresh_wifi_binding();
+                                            self.show_toast(self.wifi_status_line.clone());
                                         }
-                                        if m.should_crop_circle(self.board_info.as_ref()) {
-                                            caps.push("Circular Crop");
+                                        if action_button(
+                                            ui,
+                                            None,
+                                            "Permissions",
+                                            Tone::Neutral,
+                                            false,
+                                            vec2(98.0, 32.0),
+                                        )
+                                        .clicked()
+                                            && let Some(a) = &self.android
+                                        {
+                                            let _ = a.request_discovery_permissions();
                                         }
-                                        if m.encrypted_ap {
-                                            caps.push("WPA2 AP");
-                                        }
-                                        if !caps.is_empty() {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Capabilities: {}",
-                                                    caps.join(" • ")
-                                                ))
-                                                .small()
-                                                .color(SUCCESS),
-                                            );
-                                        }
-                                    }
+                                    });
                                 });
                         }
 
-                        // 6. Telemetry & System
-                        egui::CollapsingHeader::new("Sensors, Factory Modes & Power")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                if let Some(s) = &self.sensor_telemetry {
-                                    ui.monospace(format!(
-                                        "UDP 58098 Sensor: angle={} deg, aux={:?}, extra={}",
-                                        s.angle_deg, s.aux, s.extra
-                                    ));
+                        // Discovered Cameras Card
+                        let disc_badge = format!("{}", self.discovered.len());
+                        accordion_card(
+                            ui,
+                            "conn_discovered",
+                            Icon::Radio,
+                            "Discovered Cameras",
+                            Some(&disc_badge),
+                            true,
+                            |ui| {
+                                if self.discovered.is_empty() {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("No cameras discovered yet")
+                                                .strong()
+                                                .size(13.5)
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "Join your camera's Wi-Fi (192.168.5.x or 192.168.10.x) and tap Scan.",
+                                            )
+                                            .size(12.0)
+                                            .color(theme::TEXT_MUTED),
+                                        );
+                                        ui.add_space(6.0);
+                                    });
                                 } else {
-                                    ui.label("No UDP 58098 sensor packets received yet.");
-                                }
-                                if let Some(k) = &self.last_remote_key {
-                                    ui.monospace(format!(
-                                        "ML Remote Key (SETCMD 0x0090): key={}, count={}",
-                                        k.key_val, k.press_count
-                                    ));
-                                }
-                                if let Some(v) = self.remote_version {
-                                    ui.monospace(format!("ML Firmware Version (0x1002): {v}"));
-                                }
+                                    let devs = self.discovered.clone();
+                                    for dev in devs {
+                                        let is_active = self.session.is_some()
+                                            && self.connected_addr == dev.ip.to_string();
+                                        theme::item_card_frame(is_active).show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                                    let spec = dev
+                                                        .board_info
+                                                        .as_ref()
+                                                        .and_then(BoardInfo::model_spec);
+                                                    let model = spec.map_or_else(
+                                                        || {
+                                                            dev.board_info.as_ref().map_or(
+                                                                "Unknown Camera",
+                                                                BoardInfo::display_model,
+                                                            )
+                                                        },
+                                                        |m| m.canonical_name,
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        badge_pill(
+                                                            ui,
+                                                            dev.family.short_label(),
+                                                            Tone::Accent,
+                                                            1.0,
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(model)
+                                                                .strong()
+                                                                .size(14.5)
+                                                                .color(theme::TEXT_PRIMARY),
+                                                        );
+                                                        if let Some(m) = spec {
+                                                            badge_pill(
+                                                                ui,
+                                                                m.sensor_tier_label(),
+                                                                Tone::Neutral,
+                                                                1.0,
+                                                            );
+                                                        }
+                                                    });
 
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui.button("HF Reliability ON").clicked() {
-                                        self.send_cmd(SessionCommand::TriggerReliability(1));
+                                                    let fw = dev
+                                                        .board_info
+                                                        .as_ref()
+                                                        .and_then(|b| b.firmware.as_deref())
+                                                        .unwrap_or("—");
+                                                    let soc = dev
+                                                        .board_info
+                                                        .as_ref()
+                                                        .and_then(|b| b.soc.as_deref())
+                                                        .unwrap_or("—");
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{}  •  SoC {soc}  •  FW {fw}  •  {}",
+                                                            dev.ip, dev.source
+                                                        ))
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(theme::TEXT_MUTED),
+                                                    );
+                                                });
+
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if is_active {
+                                                            badge_pill(
+                                                                ui,
+                                                                "Connected",
+                                                                Tone::Success,
+                                                                1.0,
+                                                            );
+                                                        } else if action_button(
+                                                            ui,
+                                                            None,
+                                                            "Connect",
+                                                            Tone::Accent,
+                                                            true,
+                                                            vec2(88.0, 34.0),
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            let target = match dev.family {
+                                                                ProtocolFamily::Hf => {
+                                                                    ConnectionTarget::Hf {
+                                                                        ip: dev.ip,
+                                                                        stream_url: None,
+                                                                    }
+                                                                }
+                                                                ProtocolFamily::Ml => {
+                                                                    ConnectionTarget::Ml {
+                                                                        ip: dev.ip,
+                                                                    }
+                                                                }
+                                                            };
+                                                            self.connect_target(
+                                                                ctx,
+                                                                target,
+                                                                PortOverrides::default(),
+                                                                dev.board_info.clone(),
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                        ui.add_space(6.0);
                                     }
-                                    if ui.button("HF Reliability OFF").clicked() {
-                                        self.send_cmd(SessionCommand::TriggerReliability(0));
-                                    }
-                                    if ui
-                                        .checkbox(&mut self.aging_on, "ML Aging (0x1058)")
-                                        .changed()
+                                }
+                            },
+                        );
+
+                        // Manual Connection Card
+                        accordion_card(
+                            ui,
+                            "conn_manual",
+                            Icon::Sliders,
+                            "Manual Connection",
+                            None,
+                            true,
+                            |ui| {
+                                let prev = self.manual_mode;
+                                if segmented_control(
+                                    ui,
+                                    "manual_mode_seg",
+                                    &mut self.manual_mode,
+                                    &[
+                                        (ManualMode::Hf, "HF (5.1)"),
+                                        (ManualMode::Ml, "ML (10.123)"),
+                                        (ManualMode::RawUrl, "MJPEG URL"),
+                                    ],
+                                    34.0,
+                                    1.0,
+                                ) && self.manual_mode != prev
+                                {
+                                    self.manual_ip_or_url = match self.manual_mode {
+                                        ManualMode::Hf => HF_DEFAULT_IP.to_string(),
+                                        ManualMode::Ml => ML_DEFAULT_IP.to_string(),
+                                        ManualMode::RawUrl => {
+                                            "http://192.168.5.1:8080/stream".into()
+                                        }
+                                    };
+                                }
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    let field_w = (ui.available_width() - 102.0).max(120.0);
+                                    ui.add_sized(
+                                        vec2(field_w, 36.0),
+                                        styled_text_input(
+                                            &mut self.manual_ip_or_url,
+                                            "IP address or stream URL",
+                                            false,
+                                        ),
+                                    );
+                                    if action_button(
+                                        ui,
+                                        None,
+                                        "Connect",
+                                        Tone::Accent,
+                                        true,
+                                        vec2(92.0, 36.0),
+                                    )
+                                    .clicked()
                                     {
-                                        self.send_cmd(SessionCommand::SetAging(self.aging_on));
+                                        match self.manual_mode {
+                                            ManualMode::Hf => {
+                                                if let Ok(ip) =
+                                                    self.manual_ip_or_url.trim().parse::<Ipv4Addr>()
+                                                {
+                                                    self.connect_target(
+                                                        ctx,
+                                                        ConnectionTarget::Hf {
+                                                            ip,
+                                                            stream_url: None,
+                                                        },
+                                                        PortOverrides::default(),
+                                                        None,
+                                                    );
+                                                } else {
+                                                    self.show_toast("Invalid IPv4 address");
+                                                }
+                                            }
+                                            ManualMode::Ml => {
+                                                if let Ok(ip) =
+                                                    self.manual_ip_or_url.trim().parse::<Ipv4Addr>()
+                                                {
+                                                    self.connect_target(
+                                                        ctx,
+                                                        ConnectionTarget::Ml { ip },
+                                                        PortOverrides::default(),
+                                                        None,
+                                                    );
+                                                } else {
+                                                    self.show_toast("Invalid IPv4 address");
+                                                }
+                                            }
+                                            ManualMode::RawUrl => {
+                                                let url = self.manual_ip_or_url.trim().to_string();
+                                                self.connect_target(
+                                                    ctx,
+                                                    ConnectionTarget::RawStream { url },
+                                                    PortOverrides::default(),
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
+                            },
+                        );
+
+                        // Wi-Fi AP / STA Provisioning
+                        accordion_card(
+                            ui,
+                            "conn_wifi_prov",
+                            Icon::Wifi,
+                            "Wi-Fi STA / SoftAP Provisioning",
+                            None,
+                            false,
+                            |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if action_button(
+                                        ui,
+                                        Some(Icon::Scan),
+                                        "Scan APs",
+                                        Tone::Neutral,
+                                        false,
+                                        vec2(102.0, 32.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.send_cmd(SessionCommand::ScanWifiAps);
+                                    }
+                                    if action_button(
+                                        ui,
+                                        Some(Icon::Refresh),
+                                        "Wi-Fi Info",
+                                        Tone::Neutral,
+                                        false,
+                                        vec2(102.0, 32.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.send_cmd(SessionCommand::QueryWifiInfo);
+                                    }
+                                    if action_button(
+                                        ui,
+                                        Some(Icon::Radio),
+                                        "Start SoftAP",
+                                        Tone::Neutral,
+                                        false,
+                                        vec2(114.0, 32.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.send_cmd(SessionCommand::StartSoftAp);
                                     }
                                 });
 
-                                ui.separator();
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui.button("HF Reboot (66 3E)").clicked() {
-                                        self.send_cmd(SessionCommand::Reboot);
-                                    }
-                                    if ui.button("ML Power Off (0x1019)").clicked() {
-                                        self.send_cmd(SessionCommand::PowerOff);
-                                    }
-                                    if ui
-                                        .add(egui::Button::new(
-                                            RichText::new("HF Factory Reset (66 42)").color(DANGER),
+                                if !self.wifi_connected_ap.is_empty()
+                                    || !self.wifi_self_ap.is_empty()
+                                {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Connected: {}  |  Self AP: {}",
+                                            self.wifi_connected_ap, self.wifi_self_ap
                                         ))
-                                        .clicked()
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(theme::ACCENT_BRIGHT),
+                                    );
+                                }
+                                if !self.wifi_ap_list.is_empty() {
+                                    ui.label(
+                                        RichText::new(&self.wifi_ap_list)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                }
+                                ui.add_space(6.0);
+                                ui.add_sized(
+                                    vec2(ui.available_width(), 34.0),
+                                    styled_text_input(&mut self.wifi_ssid, "Target SSID", false),
+                                );
+                                ui.add_space(6.0);
+                                ui.add_sized(
+                                    vec2(ui.available_width(), 34.0),
+                                    styled_text_input(
+                                        &mut self.wifi_password,
+                                        "Wi-Fi Password",
+                                        true,
+                                    ),
+                                );
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Save").size(12.5).color(theme::TEXT_SECONDARY),
+                                    );
+                                    toggle_switch(ui, &mut self.wifi_save);
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("ML Mode:")
+                                            .size(12.5)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    ui.add(egui::DragValue::new(&mut self.wifi_mode).range(0..=3));
+                                    if action_button(
+                                        ui,
+                                        None,
+                                        "Connect AP",
+                                        Tone::Accent,
+                                        false,
+                                        vec2(102.0, 32.0),
+                                    )
+                                    .clicked()
                                     {
-                                        self.send_cmd(SessionCommand::ResetDefault);
+                                        let ssid = self.wifi_ssid.clone();
+                                        let password = self.wifi_password.clone();
+                                        let mode = self.wifi_mode;
+                                        let save = self.wifi_save;
+                                        self.send_cmd(SessionCommand::ConnectWifiAp {
+                                            mode,
+                                            ssid,
+                                            password,
+                                            save,
+                                        });
+                                    }
+                                    if action_button(
+                                        ui,
+                                        None,
+                                        "Forget AP",
+                                        Tone::Danger,
+                                        false,
+                                        vec2(92.0, 32.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        let ssid = self.wifi_ssid.clone();
+                                        self.send_cmd(SessionCommand::ForgetWifiAp(ssid));
                                     }
                                 });
-                            });
+                            },
+                        );
+
+                        // Board Info JSON Editor
+                        accordion_card(
+                            ui,
+                            "conn_board_json",
+                            Icon::Cpu,
+                            "Board Info JSON",
+                            None,
+                            false,
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    if action_button(
+                                        ui,
+                                        Some(Icon::Refresh),
+                                        "Refresh",
+                                        Tone::Neutral,
+                                        false,
+                                        vec2(96.0, 32.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.send_cmd(SessionCommand::RefreshBoardInfo);
+                                    }
+                                    if action_button(
+                                        ui,
+                                        Some(Icon::Check),
+                                        "Write to Device",
+                                        Tone::Warn,
+                                        false,
+                                        vec2(132.0, 32.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        let json = self.board_info_editor.clone();
+                                        self.send_cmd(SessionCommand::UpdateBoardInfoJson(json));
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.board_info_editor)
+                                        .code_editor()
+                                        .desired_rows(7)
+                                        .desired_width(f32::INFINITY),
+                                );
+                            },
+                        );
+
+                        // Firmware OTA
+                        accordion_card(
+                            ui,
+                            "conn_ota",
+                            Icon::Download,
+                            "Firmware OTA Update",
+                            None,
+                            false,
+                            |ui| {
+                                ui.add_sized(
+                                    vec2(ui.available_width(), 34.0),
+                                    styled_text_input(&mut self.ota_url, "Firmware HTTP URL", false),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    let ip_w = (ui.available_width() - 98.0).max(100.0);
+                                    ui.add_sized(
+                                        vec2(ip_w, 34.0),
+                                        styled_text_input(
+                                            &mut self.ota_ml_ip,
+                                            "ML Server IP",
+                                            false,
+                                        ),
+                                    );
+                                    ui.add_sized(
+                                        vec2(88.0, 34.0),
+                                        styled_text_input(&mut self.ota_ml_port, "Port", false),
+                                    );
+                                });
+                                ui.add_space(8.0);
+                                if action_button(
+                                    ui,
+                                    Some(Icon::Download),
+                                    "Start OTA Update",
+                                    Tone::Warn,
+                                    false,
+                                    vec2(156.0, 34.0),
+                                )
+                                .clicked()
+                                {
+                                    let ml_ip = self.ota_ml_ip.trim().parse::<Ipv4Addr>().ok();
+                                    let ml_port =
+                                        self.ota_ml_port.trim().parse::<u16>().unwrap_or(8080);
+                                    let url = self.ota_url.clone();
+                                    self.send_cmd(SessionCommand::StartOta {
+                                        url,
+                                        ml_ip,
+                                        ml_port,
+                                    });
+                                }
+                            },
+                        );
+
+                        // BLE GATT Provisioning
+                        accordion_card(
+                            ui,
+                            "conn_ble",
+                            Icon::Bluetooth,
+                            "BLE GATT Provisioning (0xFE01)",
+                            None,
+                            false,
+                            |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Service: {BLE_SERVICE_UUID}\nWrite:   {BLE_WRITE_CHAR_UUID}\nNotify:  {BLE_NOTIFY_CHAR_UUID}"
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme::TEXT_MUTED),
+                                );
+                                ui.add_space(6.0);
+                                ui.add_sized(
+                                    vec2(ui.available_width(), 34.0),
+                                    styled_text_input(
+                                        &mut self.ble_json_input,
+                                        "Config JSON",
+                                        false,
+                                    ),
+                                );
+                                let wire = encode_ble_config_write(&self.ble_json_input);
+                                let mut hex = String::with_capacity(wire.len() * 3);
+                                for b in &wire {
+                                    let _ = write!(hex, "{b:02X} ");
+                                }
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!("0xFE02 ({} B): {hex}", wire.len()))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme::ACCENT_BRIGHT),
+                                );
+                            },
+                        );
+
+                        // Protocol Log Console
+                        let log_count = format!("{}", self.logs.len());
+                        accordion_card(
+                            ui,
+                            "conn_logs",
+                            Icon::Terminal,
+                            "Protocol Log",
+                            Some(&log_count),
+                            true,
+                            |ui| {
+                                if !self.wifi_status_line.is_empty() {
+                                    ui.label(
+                                        RichText::new(&self.wifi_status_line)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(theme::SUCCESS),
+                                    );
+                                    ui.add_space(4.0);
+                                }
+                                ui.horizontal(|ui| {
+                                    if action_button(
+                                        ui,
+                                        Some(Icon::Copy),
+                                        "Copy Logs",
+                                        Tone::Neutral,
+                                        false,
+                                        vec2(106.0, 30.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        let all = self
+                                            .logs
+                                            .iter()
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        ctx.copy_text(all);
+                                        self.show_toast("Copied protocol logs");
+                                    }
+                                    if action_button(
+                                        ui,
+                                        Some(Icon::Trash),
+                                        "Clear",
+                                        Tone::Neutral,
+                                        false,
+                                        vec2(82.0, 30.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.logs.clear();
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgb(9, 13, 20))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        egui::ScrollArea::vertical()
+                                            .max_height(210.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                if self.logs.is_empty() {
+                                                    ui.label(
+                                                        RichText::new("No log entries.")
+                                                            .monospace()
+                                                            .size(11.0)
+                                                            .color(theme::TEXT_MUTED),
+                                                    );
+                                                } else {
+                                                    for line in self.logs.iter().rev().take(50) {
+                                                        ui.label(
+                                                            RichText::new(line)
+                                                                .monospace()
+                                                                .size(11.0)
+                                                                .color(log_line_color(line)),
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                    });
+                            },
+                        );
                     });
             });
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn draw_connect_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(8.0);
-            ui.heading("Connection, Discovery & Provisioning");
+    // ── Media Gallery Tab & Lightbox ─────────────────────────────────────────
 
-            // Android App-Only Camera Wi-Fi (WifiNetworkSpecifier) + manual bind helpers
-            #[cfg(target_os = "android")]
-            if self.android.is_some() {
-                ui.add_space(6.0);
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(24, 30, 42))
-                    .corner_radius(10.0)
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(51, 65, 85)))
-                    .inner_margin(10.0)
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("App-Only Camera Wi-Fi (keeps main Wi-Fi / internet)")
-                                .strong()
-                                .color(SUCCESS),
-                        );
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("SSID prefix:");
-                            for preset in ["bebird", "Bebird", "BEBIRD", "xlife"] {
-                                if ui
-                                    .selectable_label(self.p2p_ssid_prefix == preset, preset)
-                                    .clicked()
-                                {
-                                    self.p2p_ssid_prefix = preset.into();
-                                    self.p2p_exact_ssid = false;
-                                }
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.text_edit_singleline(&mut self.p2p_ssid_prefix);
-                            ui.checkbox(&mut self.p2p_exact_ssid, "Exact");
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Password (optional):");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.p2p_passphrase).password(true),
-                            );
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Connect Camera Wi-Fi (App-Only)")
-                                            .strong()
-                                            .color(BG_DARK),
-                                    )
-                                    .fill(SUCCESS),
-                                )
-                                .clicked()
-                            {
-                                self.request_app_only_camera_wifi();
-                            }
-                            if ui.button("Release Camera Wi-Fi").clicked() {
-                                self.release_app_only_camera_wifi();
-                            }
-                            if ui.button("Bind Existing Wi-Fi").clicked() {
-                                self.refresh_wifi_binding();
-                                self.show_toast(self.wifi_status_line.clone());
-                            }
-                            if ui.button("Permissions").clicked()
-                                && let Some(a) = &self.android
-                            {
-                                let _ = a.request_discovery_permissions();
-                            }
-                        });
-                    });
+    fn ensure_gallery_thumbs(&mut self, ctx: &egui::Context, visible_paths: &[PathBuf]) {
+        // Load at most 2 new thumbnails per frame to keep UI scrolling silky smooth
+        let mut loaded = 0usize;
+        for path in visible_paths {
+            if self.gallery_thumbs.contains_key(path) {
+                continue;
             }
-
-            // Active scan
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                let scan_lbl = if self.scan_in_progress {
-                    "Scanning..."
-                } else {
-                    "Active Scan (HF + ML)"
-                };
-                if ui
-                    .add_enabled(!self.scan_in_progress, egui::Button::new(scan_lbl).fill(ACCENT))
-                    .clicked()
-                {
-                    self.start_active_scan(ctx, false);
+            if let Ok(bytes) = std::fs::read(path)
+                && let Ok(img) = image::load_from_memory(&bytes)
+            {
+                let thumb = img.thumbnail(320, 240).to_rgba8();
+                let ci = ColorImage::from_rgba_unmultiplied(
+                    [thumb.width() as usize, thumb.height() as usize],
+                    thumb.as_raw(),
+                );
+                let key = format!("thumb_{}", path.display());
+                let handle = ctx.load_texture(key, ci, TextureOptions::LINEAR);
+                self.gallery_thumbs.insert(path.clone(), handle);
+                loaded += 1;
+                if loaded >= 2 {
+                    ctx.request_repaint();
+                    break;
                 }
-                if self.session.is_some() && ui.button("Disconnect").clicked() {
-                    self.disconnect();
-                }
-            });
-
-            // Discovered devices list
-            ui.add_space(8.0);
-            egui::CollapsingHeader::new(format!("Discovered Devices ({})", self.discovered.len()))
-                .default_open(true)
-                .show(ui, |ui| {
-                    if self.discovered.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "No cameras found yet. Join camera Wi-Fi (192.168.5.x or 192.168.10.x) and tap Active Scan.",
-                            )
-                            .color(Color32::GRAY),
-                        );
-                    } else {
-                        let devs = self.discovered.clone();
-                        for dev in devs {
-                            egui::Frame::new()
-                                .fill(Color32::from_rgb(28, 33, 44))
-                                .corner_radius(8.0)
-                                .inner_margin(8.0)
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            let spec = dev.board_info.as_ref().and_then(BoardInfo::model_spec);
-                                            let model = spec.map_or_else(
-                                                || {
-                                                    dev.board_info.as_ref().map_or(
-                                                        "Unknown Model",
-                                                        BoardInfo::display_model,
-                                                    )
-                                                },
-                                                |m| m.canonical_name,
-                                            );
-                                            let fw = dev
-                                                .board_info
-                                                .as_ref()
-                                                .and_then(|b| b.firmware.as_deref())
-                                                .unwrap_or("?");
-                                            let soc = dev
-                                                .board_info
-                                                .as_ref()
-                                                .and_then(|b| b.soc.as_deref())
-                                                .unwrap_or("?");
-                                            let tier = spec.map_or_default(|m| {
-                                                format!(
-                                                    " ({}, ID {})",
-                                                    m.sensor_tier_label(),
-                                                    m.product_id
-                                                )
-                                            });
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "[{}] {model}{tier} — {}",
-                                                    dev.family.short_label(),
-                                                    dev.ip
-                                                ))
-                                                .strong(),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "SoC: {soc} | FW: {fw} | via {}",
-                                                    dev.source
-                                                ))
-                                                .small()
-                                                .color(Color32::GRAY),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui.button("Connect").clicked() {
-                                                    let target = match dev.family {
-                                                        ProtocolFamily::Hf => ConnectionTarget::Hf {
-                                                            ip: dev.ip,
-                                                            stream_url: None,
-                                                        },
-                                                        ProtocolFamily::Ml => {
-                                                            ConnectionTarget::Ml { ip: dev.ip }
-                                                        }
-                                                    };
-                                                    self.connect_target(
-                                                        ctx,
-                                                        target,
-                                                        PortOverrides::default(),
-                                                        dev.board_info.clone(),
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
-                            ui.add_space(4.0);
-                        }
-                    }
-                });
-
-            // Manual connection
-            egui::CollapsingHeader::new("Manual Connect")
-                .default_open(true)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(self.manual_mode == ManualMode::Hf, "HF (192.168.5.1)")
-                            .clicked()
-                        {
-                            self.manual_mode = ManualMode::Hf;
-                            self.manual_ip_or_url = HF_DEFAULT_IP.to_string();
-                        }
-                        if ui
-                            .selectable_label(
-                                self.manual_mode == ManualMode::Ml,
-                                "ML (192.168.10.123)",
-                            )
-                            .clicked()
-                        {
-                            self.manual_mode = ManualMode::Ml;
-                            self.manual_ip_or_url = ML_DEFAULT_IP.to_string();
-                        }
-                        if ui
-                            .selectable_label(
-                                self.manual_mode == ManualMode::RawUrl,
-                                "TCP/HTTP MJPEG",
-                            )
-                            .clicked()
-                        {
-                            self.manual_mode = ManualMode::RawUrl;
-                            self.manual_ip_or_url = "http://192.168.5.1:8080/stream".into();
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut self.manual_ip_or_url);
-                        if ui.button("Connect").clicked() {
-                            match self.manual_mode {
-                                ManualMode::Hf => {
-                                    if let Ok(ip) = self.manual_ip_or_url.trim().parse::<Ipv4Addr>()
-                                    {
-                                        self.connect_target(
-                                            ctx,
-                                            ConnectionTarget::Hf {
-                                                ip,
-                                                stream_url: None,
-                                            },
-                                            PortOverrides::default(),
-                                            None,
-                                        );
-                                    } else {
-                                        self.show_toast("Invalid IPv4 address");
-                                    }
-                                }
-                                ManualMode::Ml => {
-                                    if let Ok(ip) = self.manual_ip_or_url.trim().parse::<Ipv4Addr>()
-                                    {
-                                        self.connect_target(
-                                            ctx,
-                                            ConnectionTarget::Ml { ip },
-                                            PortOverrides::default(),
-                                            None,
-                                        );
-                                    } else {
-                                        self.show_toast("Invalid IPv4 address");
-                                    }
-                                }
-                                ManualMode::RawUrl => {
-                                    let url = self.manual_ip_or_url.trim().to_string();
-                                    self.connect_target(
-                                        ctx,
-                                        ConnectionTarget::RawStream { url },
-                                        PortOverrides::default(),
-                                        None,
-                                    );
-                                }
-                            }
-                        }
-                    });
-                });
-
-            // Wi-Fi AP / STA Provisioning
-            egui::CollapsingHeader::new("Wi-Fi Provisioning (HF 66 39 / ML 0x1010)")
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("Scan AP List").clicked() {
-                            self.send_cmd(SessionCommand::ScanWifiAps);
-                        }
-                        if ui.button("Query Wi-Fi Info").clicked() {
-                            self.send_cmd(SessionCommand::QueryWifiInfo);
-                        }
-                        if ui.button("Start SoftAP (66 3D)").clicked() {
-                            self.send_cmd(SessionCommand::StartSoftAp);
-                        }
-                    });
-                    if !self.wifi_connected_ap.is_empty() || !self.wifi_self_ap.is_empty() {
-                        ui.monospace(format!(
-                            "Connected/State: {} | Self AP: {}",
-                            self.wifi_connected_ap, self.wifi_self_ap
-                        ));
-                    }
-                    if !self.wifi_ap_list.is_empty() {
-                        ui.monospace(&self.wifi_ap_list);
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("SSID:");
-                        ui.text_edit_singleline(&mut self.wifi_ssid);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Password:");
-                        ui.add(egui::TextEdit::singleline(&mut self.wifi_password).password(true));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.wifi_save, "Save");
-                        ui.label("ML Mode:");
-                        ui.add(egui::DragValue::new(&mut self.wifi_mode).range(0..=3));
-                        if ui.button("Connect AP").clicked() {
-                            let ssid = self.wifi_ssid.clone();
-                            let password = self.wifi_password.clone();
-                            let mode = self.wifi_mode;
-                            let save = self.wifi_save;
-                            self.send_cmd(SessionCommand::ConnectWifiAp {
-                                mode,
-                                ssid,
-                                password,
-                                save,
-                            });
-                        }
-                        if ui.button("Forget/Clear AP").clicked() {
-                            let ssid = self.wifi_ssid.clone();
-                            self.send_cmd(SessionCommand::ForgetWifiAp(ssid));
-                        }
-                    });
-                });
-
-            // BLE GATT Provisioning Reference & Payload Builder
-            egui::CollapsingHeader::new("BLE GATT Provisioning (Service 0xFE01)")
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.monospace(format!("Service: {BLE_SERVICE_UUID}"));
-                    ui.monospace(format!("Write:   {BLE_WRITE_CHAR_UUID}"));
-                    ui.monospace(format!("Notify:  {BLE_NOTIFY_CHAR_UUID}"));
-                    ui.horizontal(|ui| {
-                        ui.label("Config JSON:");
-                        ui.text_edit_singleline(&mut self.ble_json_input);
-                    });
-                    let wire = encode_ble_config_write(&self.ble_json_input);
-                    let mut hex = String::with_capacity(wire.len() * 3);
-                    for b in &wire {
-                        let _ = write!(hex, "{b:02X} ");
-                    }
-                    ui.monospace(format!("0xFE02 payload ({} B): {hex}", wire.len()));
-                });
-
-            // Board Info JSON Editor
-            egui::CollapsingHeader::new("Board Info JSON (HF 66 39 / ML 0x1060)")
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("Refresh").clicked() {
-                            self.send_cmd(SessionCommand::RefreshBoardInfo);
-                        }
-                        if ui.button("Write JSON to Device").clicked() {
-                            let json = self.board_info_editor.clone();
-                            self.send_cmd(SessionCommand::UpdateBoardInfoJson(json));
-                        }
-                    });
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.board_info_editor)
-                            .code_editor()
-                            .desired_rows(6)
-                            .desired_width(f32::INFINITY),
-                    );
-                });
-
-            // OTA Firmware Update
-            egui::CollapsingHeader::new("Firmware OTA (HF 66 38 / ML 0x1051)")
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("URL / Path:");
-                        ui.text_edit_singleline(&mut self.ota_url);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("ML Server IP:");
-                        ui.text_edit_singleline(&mut self.ota_ml_ip);
-                        ui.label("Port:");
-                        ui.text_edit_singleline(&mut self.ota_ml_port);
-                    });
-                    if ui.button("Start OTA Update").clicked() {
-                        let ml_ip = self.ota_ml_ip.trim().parse::<Ipv4Addr>().ok();
-                        let ml_port = self.ota_ml_port.trim().parse::<u16>().unwrap_or(8080);
-                        let url = self.ota_url.clone();
-                        self.send_cmd(SessionCommand::StartOta {
-                            url,
-                            ml_ip,
-                            ml_port,
-                        });
-                    }
-                });
-
-            // Protocol Log (open by default for easy on-device troubleshooting)
-            if !self.wifi_status_line.is_empty() {
-                ui.add_space(4.0);
-                ui.monospace(&self.wifi_status_line);
             }
-            egui::CollapsingHeader::new("Protocol Log")
-                .default_open(true)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("Copy Logs").clicked() {
-                            let all = self.logs.iter().cloned().collect::<Vec<_>>().join("\n");
-                            ctx.copy_text(all);
-                            self.show_toast("Copied protocol logs to clipboard");
-                        }
-                        if ui.button("Clear").clicked() {
-                            self.logs.clear();
-                        }
-                    });
-                    for line in self.logs.iter().rev().take(40) {
-                        ui.monospace(line);
-                    }
-                });
-        });
+        }
     }
 
     fn draw_gallery_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.heading(format!("Gallery ({})", self.gallery_items.len()));
-            if ui.button("Refresh").clicked() {
-                self.gallery_items = list_gallery(&self.gallery_dir);
-            }
-        });
-        ui.label(
-            RichText::new(self.gallery_dir.display().to_string())
-                .small()
-                .color(Color32::GRAY),
-        );
-        ui.separator();
+        let photo_count = self
+            .gallery_items
+            .iter()
+            .filter(|i| i.kind == GalleryKind::Photo)
+            .count();
+        let video_count = self.gallery_items.len().saturating_sub(photo_count);
 
-        // Photo preview if selected
-        if let Some(tex) = &self.selected_photo_tex {
-            let max_h = 220.0;
-            let size = tex.resolution_vec2();
-            let scale = (max_h / size.y.max(1.0)).min(ui.available_width() / size.x.max(1.0));
-            ui.vertical_centered(|ui| {
-                ui.image((tex.id(), size * scale));
-            });
-            ui.separator();
-        }
+        let filtered: Vec<GalleryItem> = self
+            .gallery_items
+            .iter()
+            .filter(|item| match self.gallery_filter {
+                GalleryFilter::All => true,
+                GalleryFilter::Photos => item.kind == GalleryKind::Photo,
+                GalleryFilter::Videos => item.kind == GalleryKind::Video,
+            })
+            .cloned()
+            .collect();
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let items = self.gallery_items.clone();
-            if items.is_empty() {
-                ui.label(
-                    RichText::new("No captured photos or AVI recordings yet.").color(Color32::GRAY),
-                );
-                return;
-            }
-            for item in items {
+        let photo_paths: Vec<PathBuf> = filtered
+            .iter()
+            .filter(|i| i.kind == GalleryKind::Photo)
+            .map(|i| i.path.clone())
+            .collect();
+        self.ensure_gallery_thumbs(ctx, &photo_paths);
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let avail_w = ui.available_width();
+                let content_w = (avail_w - 28.0).clamp(280.0, 820.0);
+                let side_pad = ((avail_w - content_w) * 0.5).max(14.0);
+
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(26, 30, 40))
-                    .corner_radius(8.0)
-                    .inner_margin(8.0)
+                    .inner_margin(Margin {
+                        left: cast_i8(side_pad),
+                        right: cast_i8(side_pad),
+                        top: 14,
+                        bottom: 18,
+                    })
                     .show(ui, |ui| {
+                        ui.set_max_width(content_w);
+                        ui.spacing_mut().item_spacing.y = 12.0;
+
+                        // Header
                         ui.horizontal(|ui| {
-                            let badge = match item.kind {
-                                GalleryKind::Photo => "[JPG]",
-                                GalleryKind::Video => "[AVI]",
-                            };
-                            ui.label(RichText::new(badge).strong().color(ACCENT));
-                            ui.label(&item.filename);
-                            #[allow(clippy::cast_precision_loss)]
-                            let kib = item.size_bytes as f64 / 1024.0;
-                            ui.label(
-                                RichText::new(format!("{kib:.1} KiB"))
-                                    .small()
-                                    .color(Color32::GRAY),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(egui::Button::new(
-                                            RichText::new("Delete").color(DANGER),
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    RichText::new("Media Gallery")
+                                        .strong()
+                                        .size(20.0)
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{photo_count} photo{}  •  {video_count} video{}  •  {}",
+                                        if photo_count == 1 { "" } else { "s" },
+                                        if video_count == 1 { "" } else { "s" },
+                                        self.gallery_dir.display()
+                                    ))
+                                    .size(11.5)
+                                    .color(theme::TEXT_MUTED),
+                                );
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if icon_button(
+                                    ui,
+                                    Icon::Refresh,
+                                    34.0,
+                                    Tone::Neutral,
+                                    "Refresh gallery",
+                                    1.0,
+                                )
+                                .clicked()
+                                {
+                                    self.gallery_items = list_gallery(&self.gallery_dir);
+                                }
+                            });
+                        });
+
+                        // Filter Segmented Control
+                        let all_lbl = format!("All ({})", self.gallery_items.len());
+                        let pho_lbl = format!("Photos ({photo_count})");
+                        let vid_lbl = format!("Videos ({video_count})");
+                        segmented_control(
+                            ui,
+                            "gallery_filter_seg",
+                            &mut self.gallery_filter,
+                            &[
+                                (GalleryFilter::All, all_lbl.as_str()),
+                                (GalleryFilter::Photos, pho_lbl.as_str()),
+                                (GalleryFilter::Videos, vid_lbl.as_str()),
+                            ],
+                            34.0,
+                            1.0,
+                        );
+
+                        // Empty state
+                        if filtered.is_empty() {
+                            theme::card_frame(Margin::symmetric(20, 32)).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.vertical_centered(|ui| {
+                                    let (ic_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+                                    paint_icon(ui.painter(), ic_r, Icon::Gallery, theme::TEXT_MUTED);
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new("No captures yet")
+                                            .strong()
+                                            .size(15.5)
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Photos and MJPEG AVI recordings captured from Live View will appear here.",
+                                        )
+                                        .size(12.5)
+                                        .color(theme::TEXT_MUTED),
+                                    );
+                                });
+                            });
+                            return;
+                        }
+
+                        // Responsive thumbnail grid (2 cols on phone, 3 on tablet, 4 on wide desktop)
+                        let cols = if content_w >= 720.0 {
+                            4
+                        } else if content_w >= 480.0 {
+                            3
+                        } else {
+                            2
+                        };
+                        let gap = 10.0;
+                        #[allow(clippy::cast_precision_loss)]
+                        let card_w = ((content_w - gap * (cols - 1) as f32) / cols as f32).max(120.0);
+                        let thumb_h = (card_w * 0.72).clamp(96.0, 180.0);
+
+                        let mut to_open: Option<PathBuf> = None;
+                        let mut to_delete: Option<PathBuf> = None;
+
+                        for chunk in filtered.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for item in chunk {
+                                    let is_selected =
+                                        self.selected_photo_path.as_ref() == Some(&item.path);
+                                    egui::Frame::new()
+                                        .fill(theme::SURFACE_CARD)
+                                        .corner_radius(CornerRadius::same(13))
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if is_selected {
+                                                theme::ACCENT_BORDER
+                                            } else {
+                                                theme::BORDER_SUBTLE
+                                            },
                                         ))
-                                        .clicked()
-                                    {
-                                        let _ = std::fs::remove_file(&item.path);
-                                        if self.selected_photo_path.as_ref() == Some(&item.path) {
-                                            self.selected_photo_path = None;
-                                            self.selected_photo_tex = None;
-                                        }
-                                        self.gallery_items = list_gallery(&self.gallery_dir);
-                                    }
-                                    if item.kind == GalleryKind::Photo
-                                        && ui.button("Preview").clicked()
-                                        && let Ok(bytes) = std::fs::read(&item.path)
-                                        && let Ok(img) = image::load_from_memory(&bytes)
-                                    {
-                                        let rgba = img.to_rgba8();
-                                        let ci = ColorImage::from_rgba_unmultiplied(
-                                            [rgba.width() as usize, rgba.height() as usize],
-                                            rgba.as_raw(),
+                                        .inner_margin(Margin::same(6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(card_w - 12.0);
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 6.0;
+                                                let media_w = ui.available_width();
+                                                let (media_rect, media_resp) =
+                                                    ui.allocate_exact_size(
+                                                        vec2(media_w, thumb_h),
+                                                        Sense::click(),
+                                                    );
+
+                                                // Rounded dark backdrop
+                                                ui.painter().rect_filled(
+                                                    media_rect,
+                                                    CornerRadius::same(9),
+                                                    Color32::from_rgb(9, 13, 20),
+                                                );
+
+                                                match item.kind {
+                                                    GalleryKind::Photo => {
+                                                        if let Some(tex) =
+                                                            self.gallery_thumbs.get(&item.path)
+                                                        {
+                                                            paint_cover_image(
+                                                                ui.painter(),
+                                                                media_rect,
+                                                                tex,
+                                                                9.0,
+                                                            );
+                                                        } else {
+                                                            let ic_r = Rect::from_center_size(
+                                                                media_rect.center(),
+                                                                Vec2::splat(26.0),
+                                                            );
+                                                            paint_icon(
+                                                                ui.painter(),
+                                                                ic_r,
+                                                                Icon::Photo,
+                                                                theme::TEXT_MUTED,
+                                                            );
+                                                        }
+                                                        if media_resp.clicked() {
+                                                            to_open = Some(item.path.clone());
+                                                        }
+                                                    }
+                                                    GalleryKind::Video => {
+                                                        let ic_r = Rect::from_center_size(
+                                                            pos2(
+                                                                media_rect.center().x,
+                                                                media_rect.center().y - 6.0,
+                                                            ),
+                                                            Vec2::splat(30.0),
+                                                        );
+                                                        paint_icon(
+                                                            ui.painter(),
+                                                            ic_r,
+                                                            Icon::Film,
+                                                            theme::ACCENT_BRIGHT,
+                                                        );
+                                                        ui.painter().text(
+                                                            pos2(
+                                                                media_rect.center().x,
+                                                                media_rect.center().y + 20.0,
+                                                            ),
+                                                            Align2::CENTER_CENTER,
+                                                            "MJPEG AVI",
+                                                            FontId::monospace(10.5),
+                                                            theme::TEXT_MUTED,
+                                                        );
+                                                    }
+                                                }
+
+                                                // Top-left format pill badge inside media frame
+                                                let kind_lbl = match item.kind {
+                                                    GalleryKind::Photo => "JPG",
+                                                    GalleryKind::Video => "AVI",
+                                                };
+                                                let pill_r = Rect::from_min_size(
+                                                    pos2(
+                                                        media_rect.min.x + 6.0,
+                                                        media_rect.min.y + 6.0,
+                                                    ),
+                                                    vec2(34.0, 18.0),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    pill_r,
+                                                    CornerRadius::same(6),
+                                                    Color32::from_rgba_unmultiplied(10, 15, 22, 200),
+                                                );
+                                                ui.painter().text(
+                                                    pill_r.center(),
+                                                    Align2::CENTER_CENTER,
+                                                    kind_lbl,
+                                                    FontId::monospace(10.0),
+                                                    if item.kind == GalleryKind::Photo {
+                                                        theme::ACCENT_BRIGHT
+                                                    } else {
+                                                        theme::SUCCESS
+                                                    },
+                                                );
+
+                                                // Hover border highlight for photos
+                                                if item.kind == GalleryKind::Photo
+                                                    && media_resp.hovered()
+                                                {
+                                                    ui.painter().rect_stroke(
+                                                        media_rect,
+                                                        CornerRadius::same(9),
+                                                        Stroke::new(1.5, theme::ACCENT_BORDER),
+                                                        StrokeKind::Inside,
+                                                    );
+                                                }
+
+                                                // Metadata footer row
+                                                ui.horizontal(|ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                                        ui.label(
+                                                            RichText::new(
+                                                                widgets::format_epoch_short(
+                                                                    item.modified_epoch_secs,
+                                                                ),
+                                                            )
+                                                            .size(11.0)
+                                                            .color(theme::TEXT_PRIMARY),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(widgets::format_bytes(
+                                                                item.size_bytes,
+                                                            ))
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(theme::TEXT_MUTED),
+                                                        );
+                                                    });
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if icon_button(
+                                                                ui,
+                                                                Icon::Trash,
+                                                                26.0,
+                                                                Tone::Danger,
+                                                                "Delete file",
+                                                                1.0,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                to_delete = Some(item.path.clone());
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                        });
+                                }
+                            });
+                        }
+
+                        if let Some(p) = to_open {
+                            self.open_gallery_photo(ctx, &p);
+                        }
+                        if let Some(p) = to_delete {
+                            self.delete_gallery_item(&p);
+                        }
+                    });
+            });
+
+        // Full-screen Lightbox Preview Overlay
+        if self.selected_photo_tex.is_some() {
+            self.draw_gallery_lightbox(ctx, &photo_paths);
+        }
+    }
+
+    fn draw_gallery_lightbox(&mut self, ctx: &egui::Context, photo_paths: &[PathBuf]) {
+        let Some(selected_path) = self.selected_photo_path.clone() else {
+            return;
+        };
+        let Some(tex) = self.selected_photo_tex.clone() else {
+            return;
+        };
+        let safe = ctx.content_rect();
+
+        egui::Area::new(egui::Id::unique("gallery_lightbox"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(safe.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(safe.size());
+                ui.set_max_size(safe.size());
+                let bg_resp = ui.allocate_rect(safe, Sense::click());
+                ui.painter()
+                    .rect_filled(safe, 0.0, Color32::from_rgba_unmultiplied(6, 9, 14, 232));
+
+                let modal_w = (safe.width() - 28.0).min(760.0);
+                let modal_h = (safe.height() - 36.0).min(640.0);
+                let modal_rect = Rect::from_center_size(safe.center(), vec2(modal_w, modal_h));
+
+                let mut close_now = bg_resp.clicked()
+                    && bg_resp
+                        .interact_pointer_pos()
+                        .is_none_or(|p| !modal_rect.contains(p));
+                let mut nav_target: Option<PathBuf> = None;
+                let mut delete_now = false;
+
+                let cur_idx = photo_paths.iter().position(|p| p == &selected_path);
+                let prev_path = cur_idx
+                    .and_then(|i| i.checked_sub(1))
+                    .and_then(|i| photo_paths.get(i))
+                    .cloned();
+                let next_path = cur_idx.and_then(|i| photo_paths.get(i + 1)).cloned();
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
+                    theme::sheet_glass_frame(18, Margin::same(14)).show(ui, |ui| {
+                        ui.set_min_size(modal_rect.size() - vec2(28.0, 28.0));
+                        ui.vertical(|ui| {
+                            // Top bar: filename + dims + close
+                            ui.horizontal(|ui| {
+                                let name = selected_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("photo.jpg");
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.label(
+                                        RichText::new(name)
+                                            .strong()
+                                            .size(14.0)
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    if let Some([w, h]) = self.selected_photo_dims {
+                                        ui.label(
+                                            RichText::new(format!("{w} × {h} px"))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(theme::TEXT_MUTED),
                                         );
-                                        self.selected_photo_tex = Some(ctx.load_texture(
-                                            "gallery_preview",
-                                            ci,
-                                            TextureOptions::LINEAR,
-                                        ));
-                                        self.selected_photo_path = Some(item.path.clone());
                                     }
-                                },
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icon_button(
+                                            ui,
+                                            Icon::Close,
+                                            32.0,
+                                            Tone::Neutral,
+                                            "Close (Esc)",
+                                            1.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            close_now = true;
+                                        }
+                                        if icon_button(
+                                            ui,
+                                            Icon::Trash,
+                                            32.0,
+                                            Tone::Danger,
+                                            "Delete photo",
+                                            1.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            delete_now = true;
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.add_space(10.0);
+
+                            // Framed full photo area
+                            let img_h = (ui.available_height() - 48.0).max(160.0);
+                            let img_w = ui.available_width();
+                            let (frame_rect, _) =
+                                ui.allocate_exact_size(vec2(img_w, img_h), Sense::hover());
+                            ui.painter().rect_filled(
+                                frame_rect,
+                                CornerRadius::same(12),
+                                theme::VIEWPORT_BG,
                             );
+                            let tsz = tex.resolution_vec2();
+                            let scale = (frame_rect.width() / tsz.x.max(1.0))
+                                .min(frame_rect.height() / tsz.y.max(1.0));
+                            let draw_rect =
+                                Rect::from_center_size(frame_rect.center(), tsz * scale);
+                            ui.painter().image(
+                                tex.id(),
+                                draw_rect,
+                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+
+                            ui.add_space(10.0);
+
+                            // Bottom prev/next navigation bar
+                            ui.horizontal(|ui| {
+                                ui.add_enabled_ui(prev_path.is_some(), |ui| {
+                                    if action_button(
+                                        ui,
+                                        Some(Icon::ChevronLeft),
+                                        "Previous",
+                                        Tone::Neutral,
+                                        false,
+                                        vec2(108.0, 34.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        nav_target.clone_from(&prev_path);
+                                    }
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_enabled_ui(next_path.is_some(), |ui| {
+                                            if action_button(
+                                                ui,
+                                                Some(Icon::ChevronRight),
+                                                "Next",
+                                                Tone::Neutral,
+                                                false,
+                                                vec2(96.0, 34.0),
+                                            )
+                                            .clicked()
+                                            {
+                                                nav_target.clone_from(&next_path);
+                                            }
+                                        });
+                                    },
+                                );
+                            });
                         });
                     });
-                ui.add_space(4.0);
-            }
-        });
+                });
+
+                if delete_now {
+                    self.delete_gallery_item(&selected_path);
+                } else if close_now {
+                    self.selected_photo_path = None;
+                    self.selected_photo_tex = None;
+                    self.selected_photo_dims = None;
+                } else if let Some(target) = nav_target {
+                    self.open_gallery_photo(ctx, &target);
+                }
+            });
     }
 }
 
@@ -2272,17 +3873,17 @@ impl eframe::App for BebirdApp {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        BG_DARK.to_normalized_gamma_f32()
+        theme::BG_BASE.to_normalized_gamma_f32()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_background(&ctx);
+        self.handle_shortcuts(&ctx);
 
         let now = Instant::now();
         let angle_animating = self.gyro_stabilize && self.gyro_smoother.tick(now);
 
-        // Auto-hide floating HUD on the live video screen after inactivity
         let live_streaming = self.is_live_streaming();
         if live_streaming
             && self.hud_visible
@@ -2291,147 +3892,148 @@ impl eframe::App for BebirdApp {
             self.hud_visible = false;
         }
 
-        // Keep periodic UI repaint active while animating, connected, scanning, or waiting for Wi-Fi
+        let controls_open = self.tab == Tab::Controls;
+        let show_hud = controls_open || !live_streaming || self.hud_visible;
+        let hud_alpha = ctx.animate_bool(widgets::anim_id("hud_fade"), show_hud);
+        let hud_fading = hud_alpha > 0.01 && hud_alpha < 0.99;
+
         #[cfg(target_os = "android")]
         let wifi_pending = self.last_wifi_req_state == WifiRequestState::Requesting
             || self.pending_wifi_scan_at.is_some();
         #[cfg(not(target_os = "android"))]
         let wifi_pending = false;
-        if angle_animating {
+
+        let visual_anim = angle_animating
+            || hud_fading
+            || self.shutter_flash_at.is_some()
+            || self.scan_in_progress
+            || (self.session.is_some() && self.video_tex.is_none());
+
+        if visual_anim {
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.session.is_some() || self.scan_in_progress || wifi_pending {
+        } else if self.session.is_some() || wifi_pending || self.toast.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
         let full_rect = ui.max_rect();
-        ui.painter().rect_filled(full_rect, 0.0, BG_DARK);
+        ui.painter().rect_filled(full_rect, 0.0, theme::BG_BASE);
 
         let safe = ctx.content_rect();
-        let top_h = 42.0;
-        let bottom_h = 54.0;
+        let top_h = 44.0;
+        let bottom_h = 58.0;
 
         if matches!(self.tab, Tab::Live | Tab::Controls) {
-            let controls_open = self.tab == Tab::Controls;
-            let show_hud = controls_open || !live_streaming || self.hud_visible;
             let hud_margin = 10.0;
-            let hud_w = (safe.width() - hud_margin * 2.0).min(640.0);
+            let hud_w = (safe.width() - hud_margin * 2.0).min(620.0);
             let hud_x0 = safe.center().x - hud_w * 0.5;
-
-            let top_bar_rect = Rect::from_min_size(
-                Pos2::new(hud_x0, safe.min.y + 8.0),
-                Vec2::new(hud_w, top_h + 6.0),
-            );
+            let top_y0 = safe.min.y + 8.0;
             let nav_y0 = safe.max.y - 8.0 - bottom_h;
-            let nav_rect =
-                Rect::from_min_size(Pos2::new(hud_x0, nav_y0), Vec2::new(hud_w, bottom_h + 4.0));
 
-            // Compute floating Controls sheet rect (side drawer on wide/unfolded screens,
-            // bottom half-sheet on narrow/folded phone screens) so live video stays visible.
+            let is_wide_sheet = safe.width() >= 640.0;
             let controls_sheet_rect = if controls_open {
-                let avail_top = top_bar_rect.max.y + 8.0;
-                let avail_bot = (nav_y0 - 8.0).max(avail_top + 120.0);
-                if safe.width() >= 620.0 {
-                    let sheet_w = (safe.width() * 0.42).clamp(300.0, 380.0);
+                let avail_top = top_y0 + top_h + 10.0;
+                let avail_bot = (nav_y0 - 8.0).max(avail_top + 140.0);
+                if is_wide_sheet {
+                    let sheet_w = (safe.width() * 0.42).clamp(320.0, 395.0);
                     Rect::from_min_max(
-                        Pos2::new(safe.max.x - hud_margin - sheet_w, avail_top),
-                        Pos2::new(safe.max.x - hud_margin, avail_bot),
+                        pos2(safe.max.x - hud_margin - sheet_w, avail_top),
+                        pos2(safe.max.x - hud_margin, avail_bot),
                     )
                 } else {
-                    let sheet_h = ((avail_bot - avail_top) * 0.48)
-                        .clamp(220.0, (avail_bot - avail_top).max(220.0));
+                    let sheet_h = ((avail_bot - avail_top) * 0.54)
+                        .clamp(240.0, (avail_bot - avail_top).max(240.0));
                     Rect::from_min_max(
-                        Pos2::new(hud_x0, (avail_bot - sheet_h).max(avail_top)),
-                        Pos2::new(hud_x0 + hud_w, avail_bot),
+                        pos2(hud_x0, (avail_bot - sheet_h).max(avail_top)),
+                        pos2(hud_x0 + hud_w, avail_bot),
                     )
                 }
             } else {
                 Rect::NOTHING
             };
 
-            let live_bottom_rect = Rect::from_min_max(
-                Pos2::new(
-                    hud_x0,
-                    (safe.max.y - 8.0 - bottom_h - 8.0 - 150.0).max(safe.min.y + top_h + 16.0),
-                ),
-                Pos2::new(hud_x0 + hud_w, safe.max.y),
-            );
-
             let mut excluded = Vec::new();
             if show_hud {
-                excluded.push(top_bar_rect);
+                if self.last_top_hud_rect != Rect::NOTHING {
+                    excluded.push(self.last_top_hud_rect);
+                }
                 if controls_open {
                     excluded.push(controls_sheet_rect);
-                    excluded.push(nav_rect);
-                } else {
-                    excluded.push(live_bottom_rect);
+                }
+                if self.last_bottom_hud_rect != Rect::NOTHING {
+                    excluded.push(self.last_bottom_hud_rect);
                 }
             }
 
-            // Live video ALWAYS fills the entire window edge-to-edge behind floating controls!
+            // Full-window live video viewport
             ui.scope_builder(egui::UiBuilder::new().max_rect(full_rect), |ui| {
                 self.draw_live_tab(ui, &ctx, safe, &excluded);
             });
 
-            // Floating HUD overlays on Foreground layer so buttons/sliders never click through
-            // to the full-window video tap-to-toggle handler.
-            if show_hud {
-                // Floating top status bar
-                egui::Area::new(egui::Id::unique("floating_top_bar"))
+            // Floating HUD overlays on Foreground layer with smooth fade opacity
+            if hud_alpha > 0.02 {
+                let top_resp = egui::Area::new(egui::Id::unique("floating_top_bar"))
                     .order(egui::Order::Foreground)
-                    .fixed_pos(top_bar_rect.min)
+                    .fixed_pos(pos2(hud_x0, top_y0))
+                    .interactable(show_hud)
                     .show(&ctx, |ui| {
+                        ui.multiply_opacity(hud_alpha);
                         ui.set_min_width(hud_w);
                         ui.set_max_width(hud_w);
-                        self.draw_top_bar(ui, true);
+                        self.draw_top_bar(ui, true, 1.0);
                     });
+                self.last_top_hud_rect = top_resp.response.rect;
 
                 if controls_open {
-                    // Floating translucent Controls drawer/sheet over live video
                     egui::Area::new(egui::Id::unique("floating_controls_sheet"))
                         .order(egui::Order::Foreground)
                         .fixed_pos(controls_sheet_rect.min)
                         .show(&ctx, |ui| {
                             ui.set_min_size(controls_sheet_rect.size());
                             ui.set_max_size(controls_sheet_rect.size());
-                            self.draw_controls_tab(ui);
+                            self.draw_controls_tab(ui, !is_wide_sheet);
                         });
 
-                    // Floating bottom nav bar
-                    egui::Area::new(egui::Id::unique("floating_controls_nav"))
+                    let nav_resp = egui::Area::new(egui::Id::unique("floating_controls_nav"))
                         .order(egui::Order::Foreground)
-                        .fixed_pos(nav_rect.min)
+                        .pivot(Align2::CENTER_BOTTOM)
+                        .fixed_pos(pos2(safe.center().x, safe.max.y - 8.0))
                         .show(&ctx, |ui| {
                             ui.set_min_width(hud_w);
                             ui.set_max_width(hud_w);
-                            self.draw_bottom_nav(ui, true);
+                            self.draw_bottom_nav(ui, true, 1.0);
                         });
+                    self.last_bottom_hud_rect = nav_resp.response.rect;
                 } else {
-                    // Floating bottom quick controls + nav stacked cleanly from bottom safe edge
-                    egui::Area::new(egui::Id::unique("floating_bottom_hud"))
+                    let bot_resp = egui::Area::new(egui::Id::unique("floating_bottom_hud"))
                         .order(egui::Order::Foreground)
-                        .fixed_pos(live_bottom_rect.min)
+                        .pivot(Align2::CENTER_BOTTOM)
+                        .fixed_pos(pos2(safe.center().x, safe.max.y - 8.0))
+                        .interactable(show_hud)
                         .show(&ctx, |ui| {
+                            ui.multiply_opacity(hud_alpha);
                             ui.set_min_width(hud_w);
                             ui.set_max_width(hud_w);
                             ui.vertical(|ui| {
-                                self.draw_floating_live_controls(ui);
-                                ui.add_space(6.0);
-                                self.draw_bottom_nav(ui, true);
+                                ui.spacing_mut().item_spacing.y = 7.0;
+                                if live_streaming {
+                                    self.draw_floating_live_controls(ui, 1.0);
+                                }
+                                self.draw_bottom_nav(ui, true, 1.0);
                             });
                         });
+                    self.last_bottom_hud_rect = bot_resp.response.rect;
                 }
             }
         } else {
-            let top_rect = Rect::from_min_max(safe.min, Pos2::new(safe.max.x, safe.min.y + top_h));
-            let bottom_rect =
-                Rect::from_min_max(Pos2::new(safe.min.x, safe.max.y - bottom_h), safe.max);
+            let top_rect = Rect::from_min_max(safe.min, pos2(safe.max.x, safe.min.y + top_h));
+            let bottom_rect = Rect::from_min_max(pos2(safe.min.x, safe.max.y - bottom_h), safe.max);
             let body_rect = Rect::from_min_max(
-                Pos2::new(safe.min.x, top_rect.max.y),
-                Pos2::new(safe.max.x, bottom_rect.min.y),
+                pos2(safe.min.x, top_rect.max.y),
+                pos2(safe.max.x, bottom_rect.min.y),
             );
 
             ui.scope_builder(egui::UiBuilder::new().max_rect(top_rect), |ui| {
-                self.draw_top_bar(ui, false);
+                self.draw_top_bar(ui, false, 1.0);
             });
 
             ui.scope_builder(
@@ -2444,19 +4046,14 @@ impl eframe::App for BebirdApp {
             );
 
             ui.scope_builder(egui::UiBuilder::new().max_rect(bottom_rect), |ui| {
-                self.draw_bottom_nav(ui, false);
+                self.draw_bottom_nav(ui, false, 1.0);
             });
         }
     }
 }
 
 /// Renders the live camera texture using a GPU-accelerated `egui::Mesh` with rotation,
-/// left/right ear horizontal mirroring, digital zoom, and optional circular lens mask.
-///
-/// - Full-frame mode (default, and ALWAYS active when zoomed in > 1.0x) shows 100% of the
-///   camera's native sensor pixels with true aspect ratio and expands cleanly across the
-///   entire window without circular cropping.
-/// - Optional circular mask only applies when explicitly enabled at 1.0x zoom.
+/// left/right ear horizontal mirroring, digital zoom, and optional circular optical lens mask.
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn paint_otoscope_viewport(
     painter: &egui::Painter,
@@ -2474,7 +4071,6 @@ fn paint_otoscope_viewport(
     let tex_h = tex_size.y.max(1.0);
     let zoom = zoom.max(1.0);
 
-    // Never restrict zoomed video to a circle; only apply optional circle mask at 1x zoom.
     let apply_circle = circular && zoom <= 1.01;
     let mut mesh = Mesh::with_texture(tex.id());
 
@@ -2487,14 +4083,14 @@ fn paint_otoscope_viewport(
             let mx = if mirror_x { -nx } else { nx };
             let rx = mx * cos_a - ny * sin_a;
             let ry = mx * sin_a + ny * cos_a;
-            Pos2::new(
+            pos2(
                 (0.5 + rx * 0.5 * uv_scale_x).clamp(0.0, 1.0),
                 (0.5 + ry * 0.5 * uv_scale_y).clamp(0.0, 1.0),
             )
         };
 
-        let radius = (rect.width().min(rect.height()) * 0.48).max(20.0);
-        let segments: u32 = 64;
+        let radius = (rect.width().min(rect.height()) * 0.46).max(20.0);
+        let segments: u32 = 72;
         mesh.vertices.push(egui::epaint::Vertex {
             pos: center,
             uv: map_uv(0.0, 0.0),
@@ -2504,7 +4100,7 @@ fn paint_otoscope_viewport(
         for i in 0..=segments {
             let theta = (i as f32 / segments as f32) * TAU;
             let (s, c) = theta.sin_cos();
-            let pos = Pos2::new(center.x + c * radius, center.y + s * radius);
+            let pos = pos2(center.x + c * radius, center.y + s * radius);
             let uv = map_uv(c, s);
             mesh.vertices.push(egui::epaint::Vertex {
                 pos,
@@ -2516,26 +4112,46 @@ fn paint_otoscope_viewport(
             }
         }
         clipped.add(egui::Shape::mesh(mesh));
+
+        // Refined optical bezel ring + subtle outer ambient halo + cardinal ticks
         clipped.circle_stroke(
             center,
-            radius,
-            Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
+            radius + 4.0,
+            Stroke::new(3.0, Color32::from_rgba_unmultiplied(56, 189, 248, 28)),
         );
+        clipped.circle_stroke(
+            center,
+            radius + 0.5,
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(125, 232, 248, 175)),
+        );
+        for k in 0..4 {
+            let a = (k as f32) * FRAC_PI_2;
+            let (sa, ca) = a.sin_cos();
+            clipped.line_segment(
+                [
+                    pos2(
+                        center.x + ca * (radius - 7.0),
+                        center.y + sa * (radius - 7.0),
+                    ),
+                    pos2(
+                        center.x + ca * (radius + 1.0),
+                        center.y + sa * (radius + 1.0),
+                    ),
+                ],
+                Stroke::new(1.5, Color32::from_rgba_unmultiplied(186, 245, 255, 190)),
+            );
+        }
     } else {
-        // Rotate the true-aspect-ratio camera frame quad in screen space so 100% of the
-        // camera sensor is visible at 1x and zooming expands edge-to-edge across the entire window.
         let base_scale = (rect.width() / tex_w).min(rect.height() / tex_h);
         let half_w = tex_w * base_scale * zoom * 0.5;
         let half_h = tex_h * base_scale * zoom * 0.5;
 
-        // Rotating screen points by `-angle_rad` matches rotating sampled UVs by `+angle_rad`.
-        // Apply horizontal ear mirror AFTER upright rotation so Left Ear always mirrors screen X.
         let (sin_r, cos_r) = (-angle_rad).sin_cos();
         let corners = [
-            (-half_w, -half_h, Pos2::new(0.0, 0.0)),
-            (half_w, -half_h, Pos2::new(1.0, 0.0)),
-            (half_w, half_h, Pos2::new(1.0, 1.0)),
-            (-half_w, half_h, Pos2::new(0.0, 1.0)),
+            (-half_w, -half_h, pos2(0.0, 0.0)),
+            (half_w, -half_h, pos2(1.0, 0.0)),
+            (half_w, half_h, pos2(1.0, 1.0)),
+            (-half_w, half_h, pos2(0.0, 1.0)),
         ];
         for (lx, ly, uv) in corners {
             let mut rx = lx * cos_r - ly * sin_r;
@@ -2544,7 +4160,7 @@ fn paint_otoscope_viewport(
                 rx = -rx;
             }
             mesh.vertices.push(egui::epaint::Vertex {
-                pos: Pos2::new(center.x + rx, center.y + ry),
+                pos: pos2(center.x + rx, center.y + ry),
                 uv,
                 color: Color32::WHITE,
             });
@@ -2554,14 +4170,43 @@ fn paint_otoscope_viewport(
     }
 }
 
-fn configure_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG_DARK;
-    visuals.window_fill = PANEL_BG;
-    visuals.selection.bg_fill = ACCENT;
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(36, 42, 56);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 56, 74);
-    ctx.set_visuals(visuals);
+/// Paints a texture center-cropped ("object-fit: cover") with crisp GPU-rounded corners.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn paint_cover_image(painter: &egui::Painter, rect: Rect, tex: &TextureHandle, radius: f32) {
+    let tsz = tex.resolution_vec2();
+    let tex_aspect = tsz.x.max(1.0) / tsz.y.max(1.0);
+    let box_aspect = rect.width().max(1.0) / rect.height().max(1.0);
+    let uv = if tex_aspect > box_aspect {
+        let keep = box_aspect / tex_aspect;
+        let pad = (1.0 - keep) * 0.5;
+        Rect::from_min_max(pos2(pad, 0.0), pos2(1.0 - pad, 1.0))
+    } else {
+        let keep = tex_aspect / box_aspect;
+        let pad = (1.0 - keep) * 0.5;
+        Rect::from_min_max(pos2(0.0, pad), pos2(1.0, 1.0 - pad))
+    };
+    let shape = egui::epaint::RectShape::filled(
+        rect,
+        CornerRadius::same(radius.round() as u8),
+        Color32::WHITE,
+    )
+    .with_texture(tex.id(), uv);
+    painter.add(shape);
+}
+
+fn log_line_color(line: &str) -> Color32 {
+    if line.contains("ERROR") || line.contains("failed") || line.contains("error") {
+        theme::DANGER
+    } else if line.contains("OK") || line.contains("connected") || line.contains("identified") {
+        theme::SUCCESS
+    } else {
+        theme::TEXT_SECONDARY
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn cast_i8(v: f32) -> i8 {
+    v.round().clamp(0.0, 120.0) as i8
 }
 
 #[cfg(test)]
@@ -2574,7 +4219,6 @@ mod tests {
         s.push_sample(359.0);
         assert!((s.display_deg() - 359.0).abs() < 0.01);
 
-        // Jumping from 359° to 3° should move +4° across 0°, not -356° backwards
         s.push_sample(3.0);
         let t0 = s.last_tick;
         for step in 1..=30 {
@@ -2582,5 +4226,77 @@ mod tests {
         }
         let d = shortest_angle_delta_deg(359.0, s.display_deg());
         assert!(d > 0.0 && d <= 4.1, "expected small positive arc, got {d}");
+    }
+
+    #[test]
+    fn format_helpers_produce_clean_labels() {
+        assert_eq!(widgets::format_bytes(512), "512 B");
+        assert_eq!(widgets::format_bytes(42 * 1024), "42.0 KB");
+        assert_eq!(widgets::format_bytes(2 * 1_048_576), "2.0 MB");
+        assert_eq!(widgets::format_epoch_short(0), "Unknown date");
+        assert_eq!(
+            widgets::format_epoch_short(1_700_000_000),
+            "2023-11-14 22:13"
+        );
+    }
+
+    #[test]
+    fn ui_widgets_and_viewports_render_across_screen_sizes() {
+        let ctx = egui::Context::default();
+        theme::configure_theme(&ctx);
+        let tex = ctx.load_texture(
+            "test_frame",
+            ColorImage::filled([64, 48], Color32::from_rgb(30, 80, 120)),
+            TextureOptions::LINEAR,
+        );
+
+        for (w, h) in [(360.0_f32, 740.0_f32), (460.0, 840.0), (960.0, 720.0)] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, h))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let rect = ui.max_rect();
+                paint_otoscope_viewport(ui.painter(), rect, &tex, 0.35, false, 1.0, true);
+                paint_otoscope_viewport(ui.painter(), rect, &tex, 0.35, true, 1.8, false);
+                paint_otoscope_emblem(ui.painter(), rect.center(), 32.0, 0.4, true, Some(&tex));
+
+                let mut sw = true;
+                let mut seg = 0u8;
+                let mut val = 50.0_f32;
+                let _ = toggle_switch_row(ui, "Gyro Stabilization", &mut sw);
+                let _ = segmented_control(ui, "t_seg", &mut seg, &[(0, "L"), (1, "R")], 34.0, 1.0);
+                let _ = precision_slider(
+                    ui,
+                    "t_sld",
+                    Some(Icon::Sun),
+                    Some("LED"),
+                    &mut val,
+                    0.0..=100.0,
+                    "50%",
+                    None,
+                    1.0,
+                );
+                let _ = shutter_button(ui, 48.0, 1.0);
+                let _ = record_button(ui, true, 44.0, 1.0);
+                let _ = pill_chip(ui, Some(Icon::Gyro), "Gyro", true, Tone::Accent, 1.0);
+                let _ = action_button(
+                    ui,
+                    Some(Icon::Scan),
+                    "Auto Connect",
+                    Tone::Accent,
+                    true,
+                    vec2(160.0, 40.0),
+                );
+                accordion_card(ui, "t_acc", Icon::Cpu, "Specs", Some("HD"), true, |ui| {
+                    spec_tile(ui, "SoC", "BK7252N");
+                });
+            });
+            assert!(
+                !output.shapes.is_empty(),
+                "expected painted shapes for {w}x{h}"
+            );
+            output.textures_delta.clear();
+        }
     }
 }

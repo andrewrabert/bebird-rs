@@ -8,6 +8,7 @@ pub mod error;
 pub mod media;
 pub mod protocol;
 pub mod session;
+pub mod ui;
 
 pub use app::BebirdApp;
 pub use error::{Error, Result};
@@ -21,12 +22,17 @@ pub fn run_desktop() -> eframe::Result {
         .try_init();
 
     let gallery_dir = default_desktop_gallery_dir();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("bebird-rs")
+        .with_app_id("bebird-rs")
+        .with_inner_size([460.0, 840.0])
+        .with_min_inner_size([360.0, 580.0]);
+    if let Some(icon) = load_desktop_window_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("bebird-rs")
-            .with_app_id("bebird-rs")
-            .with_inner_size([440.0, 820.0])
-            .with_min_inner_size([340.0, 560.0]),
+        viewport,
         ..eframe::NativeOptions::default()
     };
 
@@ -35,6 +41,21 @@ pub fn run_desktop() -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(BebirdApp::new(cc, gallery_dir)))),
     )
+}
+
+/// Embedded 256×256 PNG rasterized from `assets/icon.svg` by `build.rs`.
+pub const APP_ICON_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app_icon.png"));
+
+#[cfg(not(target_os = "android"))]
+fn load_desktop_window_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(egui::IconData {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
 }
 
 #[cfg(not(target_os = "android"))]
