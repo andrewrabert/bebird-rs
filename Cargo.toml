@@ -22,6 +22,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2"
+zune-jpeg = "0.5"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 env_logger = "0.11"
@@ -95,6 +96,9 @@ icon = "@mipmap/ic_launcher"
 config_changes = "orientation|screenSize|screenLayout|smallestScreenSize|density|keyboard|keyboardHidden|navigation|uiMode"
 
 [profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.zune-core]
 opt-level = 3
 
 [profile.dev.package.zune-jpeg]

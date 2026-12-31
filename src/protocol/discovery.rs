@@ -126,7 +126,8 @@ pub fn active_scan(
         }
     };
 
-    // 1. HF broadcast scans on UDP 58090 (stop early once a valid BoardInfo is received)
+    // 1. HF broadcast scans on UDP 58090 in parallel across all bind/broadcast pairs,
+    // stopping early as soon as any socket receives a valid BoardInfo.
     let mut bcast_pairs: Vec<(Option<Ipv4Addr>, Ipv4Addr)> = Vec::new();
     for &local in &bind_ips {
         if let Some(lip) = local {
@@ -137,14 +138,28 @@ pub fn active_scan(
         }
     }
 
-    for (local, bcast) in bcast_pairs {
-        let already_have_hf_info = found
-            .values()
-            .any(|d| d.family == ProtocolFamily::Hf && d.board_info.is_some());
-        if already_have_hf_info {
-            break;
-        }
-        match scan_hf_broadcast(local, bcast, timeout) {
+    let bcast_done = AtomicBool::new(false);
+    let bcast_results: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = bcast_pairs
+            .into_iter()
+            .map(|(local, bcast)| {
+                let done = &bcast_done;
+                s.spawn(move || {
+                    let res = scan_hf_broadcast_cancellable(local, bcast, timeout, Some(done));
+                    if let Ok((ref devs, _)) = res
+                        && devs.iter().any(|d| d.board_info.is_some())
+                    {
+                        done.store(true, Ordering::Relaxed);
+                    }
+                    (local, bcast, res)
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+
+    for (local, bcast, res) in bcast_results {
+        match res {
             Ok((devs, bcast_diags)) => {
                 diagnostics.extend(bcast_diags);
                 if !devs.is_empty() {
@@ -165,7 +180,7 @@ pub fn active_scan(
 
     // If broadcast scan already found an HF camera with valid BoardInfo (typical on a
     // camera SoftAP where only one camera exists), return immediately instead of spending
-    // ~9 seconds probing fallback 192.168.10.1 / ML candidates.
+    // time probing fallback 192.168.10.1 / ML candidates.
     if found
         .values()
         .any(|d| d.family == ProtocolFamily::Hf && d.board_info.is_some())
@@ -200,85 +215,119 @@ pub fn active_scan(
     push_unique(&mut ml_candidates, HF_ALT_IP);
 
     diagnostics.push(format!(
-        "Probing HF={hf_candidates:?}, ML={ml_candidates:?} via wifi_ips={wifi_local_ips:?}"
+        "Probing HF={hf_candidates:?}, ML={ml_candidates:?} in parallel via wifi_ips={wifi_local_ips:?}"
     ));
 
-    // 2. Direct HF unicast probes (BoardInfo + Battery fallback), also upgrading any
-    // broadcast hit whose board_info was None.
-    for ap_ip in hf_candidates {
-        if found
-            .get(&(ap_ip, 2))
-            .is_some_and(|d| d.board_info.is_some())
-        {
-            continue;
-        }
-        let local = local_ipv4_for_same_subnet(ap_ip, wifi_local_ips);
-        let client = HfControlClient::new(ap_ip, local);
-        match client.get_board_info() {
-            Ok(info) => {
-                diagnostics.push(format!(
-                    "HF BoardInfo OK at {ap_ip}: model={}, soc={:?}, fw={:?}",
-                    info.display_model(),
-                    info.soc,
-                    info.firmware
-                ));
-                merge_found(
-                    &mut found,
-                    (ap_ip, 2),
-                    DiscoveredDevice {
-                        ip: ap_ip,
-                        family: ProtocolFamily::Hf,
-                        board_info: Some(info),
-                        source: "HF unicast 58090",
-                        last_seen: Instant::now(),
-                    },
-                );
-            }
-            Err(board_err) => {
-                diagnostics.push(format!(
-                    "HF unicast BoardInfo {ap_ip} (local={local:?}) err: {board_err}"
-                ));
-                if let Ok(batt) = client.get_battery(None) {
-                    diagnostics.push(format!(
-                        "HF battery probe OK at {ap_ip} ({}%)",
-                        batt.percent
-                    ));
-                    merge_found(
-                        &mut found,
-                        (ap_ip, 2),
-                        DiscoveredDevice {
-                            ip: ap_ip,
-                            family: ProtocolFamily::Hf,
-                            board_info: None,
-                            source: "HF battery probe",
+    // 2 & 3. Direct HF and ML unicast probes run concurrently so unresponsive IPs don't
+    // serialize multi-second timeouts.
+    let hf_to_probe: Vec<Ipv4Addr> = hf_candidates
+        .into_iter()
+        .filter(|ap_ip| {
+            found
+                .get(&(*ap_ip, 2))
+                .is_none_or(|d| d.board_info.is_none())
+        })
+        .collect();
+
+    let (hf_probe_results, ml_probe_results) = std::thread::scope(|s| {
+        let hf_handles: Vec<_> = hf_to_probe
+            .into_iter()
+            .map(|ap_ip| {
+                s.spawn(move || {
+                    let mut diags = Vec::new();
+                    let local = local_ipv4_for_same_subnet(ap_ip, wifi_local_ips);
+                    let client = HfControlClient::new(ap_ip, local);
+                    let dev = match client.get_board_info() {
+                        Ok(info) => {
+                            diags.push(format!(
+                                "HF BoardInfo OK at {ap_ip}: model={}, soc={:?}, fw={:?}",
+                                info.display_model(),
+                                info.soc,
+                                info.firmware
+                            ));
+                            Some(DiscoveredDevice {
+                                ip: ap_ip,
+                                family: ProtocolFamily::Hf,
+                                board_info: Some(info),
+                                source: "HF unicast 58090",
+                                last_seen: Instant::now(),
+                            })
+                        }
+                        Err(board_err) => {
+                            diags.push(format!(
+                                "HF unicast BoardInfo {ap_ip} (local={local:?}) err: {board_err}"
+                            ));
+                            if let Ok(batt) = client.get_battery(None) {
+                                diags.push(format!(
+                                    "HF battery probe OK at {ap_ip} ({}%)",
+                                    batt.percent
+                                ));
+                                Some(DiscoveredDevice {
+                                    ip: ap_ip,
+                                    family: ProtocolFamily::Hf,
+                                    board_info: None,
+                                    source: "HF battery probe",
+                                    last_seen: Instant::now(),
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    (ap_ip, dev, diags)
+                })
+            })
+            .collect();
+
+        let ml_handles: Vec<_> = ml_candidates
+            .into_iter()
+            .map(|ml_ip| {
+                s.spawn(move || {
+                    let mut diags = Vec::new();
+                    let local = local_ipv4_for_same_subnet(ml_ip, wifi_local_ips);
+                    let mut client = MlControlClient::new(ml_ip, local);
+                    let dev = if let Ok(batt) = client.get_battery(None) {
+                        diags.push(format!(
+                            "ML battery probe OK at {ml_ip} ({}%)",
+                            batt.percent
+                        ));
+                        let board_info = client.get_board_info().ok();
+                        Some(DiscoveredDevice {
+                            ip: ml_ip,
+                            family: ProtocolFamily::Ml,
+                            board_info,
+                            source: "ML probe 50000",
                             last_seen: Instant::now(),
-                        },
-                    );
-                }
-            }
+                        })
+                    } else {
+                        None
+                    };
+                    (ml_ip, dev, diags)
+                })
+            })
+            .collect();
+
+        let hf_res: Vec<_> = hf_handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect();
+        let ml_res: Vec<_> = ml_handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect();
+        (hf_res, ml_res)
+    });
+
+    for (ap_ip, dev, diags) in hf_probe_results {
+        diagnostics.extend(diags);
+        if let Some(d) = dev {
+            merge_found(&mut found, (ap_ip, 2), d);
         }
     }
-
-    // 3. Direct ML unicast probes (0x1017 Battery + 0x1060 BoardInfo)
-    for ml_ip in ml_candidates {
-        let local = local_ipv4_for_same_subnet(ml_ip, wifi_local_ips);
-        let mut client = MlControlClient::new(ml_ip, local);
-        if let Ok(batt) = client.get_battery(None) {
-            diagnostics.push(format!(
-                "ML battery probe OK at {ml_ip} ({}%)",
-                batt.percent
-            ));
-            let board_info = client.get_board_info().ok();
-            found.insert(
-                (ml_ip, 1),
-                DiscoveredDevice {
-                    ip: ml_ip,
-                    family: ProtocolFamily::Ml,
-                    board_info,
-                    source: "ML probe 50000",
-                    last_seen: Instant::now(),
-                },
-            );
+    for (ml_ip, dev, diags) in ml_probe_results {
+        diagnostics.extend(diags);
+        if let Some(d) = dev {
+            found.insert((ml_ip, 1), d);
         }
     }
 
@@ -296,10 +345,19 @@ pub fn scan_hf_broadcast(
     dest_ip: Ipv4Addr,
     timeout: Duration,
 ) -> std::io::Result<(Vec<DiscoveredDevice>, Vec<String>)> {
+    scan_hf_broadcast_cancellable(local_ip, dest_ip, timeout, None)
+}
+
+fn scan_hf_broadcast_cancellable(
+    local_ip: Option<Ipv4Addr>,
+    dest_ip: Ipv4Addr,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<(Vec<DiscoveredDevice>, Vec<String>)> {
     let bind_ip = local_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
     let sock = UdpSocket::bind(SocketAddrV4::new(bind_ip, 0))?;
     sock.set_broadcast(true)?;
-    sock.set_read_timeout(Some(Duration::from_millis(150)))?;
+    sock.set_read_timeout(Some(Duration::from_millis(100)))?;
     sock.send_to(
         &hf::cmd::START_CONF,
         SocketAddrV4::new(dest_ip, HF_CTRL_PORT),
@@ -310,7 +368,7 @@ pub fn scan_hf_broadcast(
     let mut chunks_by_ip: BTreeMap<Ipv4Addr, (Vec<u8>, bool)> = BTreeMap::new();
     let mut buf = [0u8; 4096];
 
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         match sock.recv_from(&mut buf) {
             Ok((n, SocketAddr::V4(src))) if n > 0 => {
                 let chunk = &buf[..n];

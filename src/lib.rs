@@ -33,6 +33,15 @@ pub fn run_desktop() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            surface: eframe::egui_wgpu::SurfaceConfig {
+                // AutoNoVsync picks Immediate -> Mailbox -> Fifo (lowest latency without panicking),
+                // and frame latency 1 avoids queuing multiple frames in the swapchain.
+                present_mode: eframe::wgpu::PresentMode::AutoNoVsync,
+                desired_maximum_frame_latency: Some(1),
+            },
+            ..eframe::egui_wgpu::WgpuConfiguration::default()
+        },
         ..eframe::NativeOptions::default()
     };
 
@@ -95,6 +104,10 @@ extern "Rust" fn android_main(app: winit::platform::android::activity::AndroidAp
     let options = eframe::NativeOptions {
         android_app: Some(app),
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            surface: eframe::egui_wgpu::SurfaceConfig {
+                present_mode: eframe::wgpu::PresentMode::AutoNoVsync,
+                desired_maximum_frame_latency: Some(1),
+            },
             wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(graphics),
             ..eframe::egui_wgpu::WgpuConfiguration::default()
         },

@@ -4,7 +4,7 @@
 #[cfg(target_os = "android")]
 use crate::android::{AndroidPlatform, WifiRequestState};
 use crate::media::{
-    DecodedFrame, GalleryItem, GalleryKind, MjpegAviWriter, list_gallery, save_snapshot_jpeg,
+    AsyncAviRecorder, FrameSnapshot, GalleryItem, GalleryKind, list_gallery, save_snapshot_jpeg,
     timestamped_path,
 };
 use crate::protocol::ble::{
@@ -49,9 +49,9 @@ fn shortest_angle_delta_deg(from_deg: f32, to_deg: f32) -> f32 {
     ((to_deg - from_deg + 540.0).rem_euclid(360.0)) - 180.0
 }
 
-/// Shortest-arc, velocity-adaptive circular exponential smoother for noisy gyro angles.
-/// Eliminates integer-degree jitter while staying responsive to deliberate rotations and
-/// avoiding `0° <-> 360°` wraparound glitches.
+/// Shortest-arc, low-latency circular filter for noisy gyro angles.
+/// Uses a tight micro-jitter deadband and fast single-stage convergence so hand rotations
+/// feel immediate while avoiding `0° <-> 360°` wraparound glitches.
 #[derive(Debug, Clone)]
 struct GyroSmoother {
     initialized: bool,
@@ -89,16 +89,15 @@ impl GyroSmoother {
             return;
         }
         let delta = shortest_angle_delta_deg(self.target_deg, wrapped);
-        let abs_d = delta.abs();
-        if abs_d >= 2.0 {
-            let w = if abs_d >= 12.0 { 0.7 } else { 0.45 };
-            self.target_deg = (self.target_deg + delta * w).rem_euclid(360.0);
+        // Suppress sub-degree static integer jitter without adding multi-frame EMA lag.
+        if delta.abs() >= 0.8 {
+            self.target_deg = wrapped;
         } else {
-            self.target_deg = (self.target_deg + delta * 0.12).rem_euclid(360.0);
+            self.target_deg = (self.target_deg + delta * 0.25).rem_euclid(360.0);
         }
     }
 
-    /// Advances the display angle smoothly toward the filtered target.
+    /// Advances the display angle rapidly toward the target.
     /// Returns `true` if still converging (caller should schedule another animation frame).
     fn tick(&mut self, now: Instant) -> bool {
         let dt = now
@@ -111,12 +110,12 @@ impl GyroSmoother {
         }
         let delta = shortest_angle_delta_deg(self.display_deg, self.target_deg);
         let abs_d = delta.abs();
-        if abs_d < 0.05 {
+        if abs_d < 0.15 {
             self.display_deg = self.target_deg;
             return false;
         }
-        let t = ((abs_d - 4.0) / 14.0).clamp(0.0, 1.0);
-        let rate = 5.5 + t * 8.5;
+        let t = ((abs_d - 2.0) / 12.0).clamp(0.0, 1.0);
+        let rate = 32.0 + t * 36.0;
         let alpha = 1.0 - (-rate * dt).exp();
         self.display_deg = (self.display_deg + delta * alpha).rem_euclid(360.0);
         true
@@ -177,7 +176,11 @@ pub struct BebirdApp {
     #[cfg(target_os = "android")]
     last_wifi_req_state: WifiRequestState,
     #[cfg(target_os = "android")]
+    last_wifi_poll: Instant,
+    #[cfg(target_os = "android")]
     pending_wifi_scan_at: Option<Instant>,
+    #[cfg(target_os = "android")]
+    cached_safe_area: Option<([i32; 2], egui::SafeAreaInsets, Instant)>,
     #[cfg(target_os = "android")]
     p2p_ssid_prefix: String,
     #[cfg(target_os = "android")]
@@ -187,7 +190,7 @@ pub struct BebirdApp {
 
     // Live video texture & viewport controls
     video_tex: Option<TextureHandle>,
-    last_frame: Option<DecodedFrame>,
+    last_frame: Option<FrameSnapshot>,
     fps: f32,
     fps_frames: u32,
     fps_window_start: Instant,
@@ -197,6 +200,7 @@ pub struct BebirdApp {
     manual_angle_offset: f32,
     zoom: f32,
     live_angle_deg: f32,
+    inline_angle_seen: bool,
     gyro_smoother: GyroSmoother,
     hud_visible: bool,
     hud_last_activity: Instant,
@@ -242,7 +246,7 @@ pub struct BebirdApp {
     ota_ml_port: String,
 
     // Media capture & gallery
-    avi_writer: Option<(MjpegAviWriter, Instant)>,
+    avi_writer: Option<(AsyncAviRecorder, Instant)>,
     gallery_items: Vec<GalleryItem>,
     gallery_filter: GalleryFilter,
     gallery_thumbs: HashMap<PathBuf, TextureHandle>,
@@ -312,7 +316,11 @@ impl BebirdApp {
             #[cfg(target_os = "android")]
             last_wifi_req_state: WifiRequestState::Idle,
             #[cfg(target_os = "android")]
+            last_wifi_poll: Instant::now(),
+            #[cfg(target_os = "android")]
             pending_wifi_scan_at: None,
+            #[cfg(target_os = "android")]
+            cached_safe_area: None,
             #[cfg(target_os = "android")]
             p2p_ssid_prefix: "bebird".into(),
             #[cfg(target_os = "android")]
@@ -330,6 +338,7 @@ impl BebirdApp {
             manual_angle_offset: 0.0,
             zoom: 1.0,
             live_angle_deg: 0.0,
+            inline_angle_seen: false,
             gyro_smoother: GyroSmoother::default(),
             hud_visible: true,
             hud_last_activity: Instant::now(),
@@ -543,6 +552,7 @@ impl BebirdApp {
         self.sensor_telemetry = None;
         self.w30_status = None;
         self.fps = 0.0;
+        self.inline_angle_seen = false;
         self.gyro_smoother.reset();
         self.hud_visible = true;
         self.hud_last_activity = Instant::now();
@@ -588,7 +598,7 @@ impl BebirdApp {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let fps = self.fps.round().clamp(10.0, 30.0) as u32;
         #[allow(clippy::cast_possible_truncation)]
-        match MjpegAviWriter::create(path, frame.width as u32, frame.height as u32, fps) {
+        match AsyncAviRecorder::create(path, frame.width as u32, frame.height as u32, fps) {
             Ok(writer) => {
                 self.avi_writer = Some((writer, Instant::now()));
                 self.show_toast("Recording started");
@@ -598,10 +608,9 @@ impl BebirdApp {
     }
 
     fn stop_recording(&mut self) {
-        if let Some((mut writer, _)) = self.avi_writer.take() {
-            let frames = writer.frame_count();
+        if let Some((writer, _)) = self.avi_writer.take() {
             match writer.finish() {
-                Ok(path) => {
+                Ok((path, frames)) => {
                     self.gallery_items = list_gallery(&self.gallery_dir);
                     let name = path
                         .file_name()
@@ -642,34 +651,49 @@ impl BebirdApp {
 
     fn poll_background(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "android")]
-        if let Some(status) = self
-            .android
-            .as_ref()
-            .and_then(AndroidPlatform::poll_camera_wifi)
         {
-            if !status.local_ips.is_empty() {
-                self.wifi_local_ips = status.local_ips;
-            }
-            if !status.gateways.is_empty() {
-                self.wifi_gateways = status.gateways;
-            }
-            if status.state != self.last_wifi_req_state {
-                self.last_wifi_req_state = status.state;
-                self.wifi_status_line = status.message.clone();
-                self.log(status.message.clone());
-                match status.state {
-                    WifiRequestState::Connected => {
-                        self.show_toast("Camera Wi-Fi connected — discovering device...");
-                        self.pending_wifi_scan_at =
-                            Some(Instant::now() + Duration::from_millis(600));
+            let poll_interval = match self.last_wifi_req_state {
+                WifiRequestState::Requesting => Some(Duration::from_millis(200)),
+                WifiRequestState::Connected => Some(Duration::from_millis(1000)),
+                WifiRequestState::Idle
+                | WifiRequestState::Unavailable
+                | WifiRequestState::Lost
+                | WifiRequestState::Error => None,
+            };
+            if let Some(interval) = poll_interval
+                && self.last_wifi_poll.elapsed() >= interval
+            {
+                self.last_wifi_poll = Instant::now();
+                if let Some(status) = self
+                    .android
+                    .as_ref()
+                    .and_then(AndroidPlatform::poll_camera_wifi)
+                {
+                    if !status.local_ips.is_empty() {
+                        self.wifi_local_ips = status.local_ips;
                     }
-                    WifiRequestState::Unavailable
-                    | WifiRequestState::Lost
-                    | WifiRequestState::Error => {
-                        self.pending_wifi_scan_at = None;
-                        self.show_toast(status.message);
+                    if !status.gateways.is_empty() {
+                        self.wifi_gateways = status.gateways;
                     }
-                    WifiRequestState::Idle | WifiRequestState::Requesting => {}
+                    if status.state != self.last_wifi_req_state {
+                        self.last_wifi_req_state = status.state;
+                        self.wifi_status_line = status.message.clone();
+                        self.log(status.message.clone());
+                        match status.state {
+                            WifiRequestState::Connected => {
+                                self.show_toast("Camera Wi-Fi connected — discovering device...");
+                                self.pending_wifi_scan_at =
+                                    Some(Instant::now() + Duration::from_millis(350));
+                            }
+                            WifiRequestState::Unavailable
+                            | WifiRequestState::Lost
+                            | WifiRequestState::Error => {
+                                self.pending_wifi_scan_at = None;
+                                self.show_toast(status.message);
+                            }
+                            WifiRequestState::Idle | WifiRequestState::Requesting => {}
+                        }
+                    }
                 }
             }
         }
@@ -756,9 +780,13 @@ impl BebirdApp {
                 SessionEvent::Aging(a) => self.aging_on = a,
                 SessionEvent::RemoteVersion(v) => self.remote_version = Some(v),
                 SessionEvent::Sensor(s) => {
-                    let raw = f32::from(s.angle_deg);
-                    self.live_angle_deg = raw;
-                    self.gyro_smoother.push_sample(raw);
+                    // Prefer frame-synchronized inline video angle when available so out-of-band
+                    // UDP 58098 packets do not fight or jitter the video frame's orientation.
+                    if !self.inline_angle_seen {
+                        let raw = f32::from(s.angle_deg);
+                        self.live_angle_deg = raw;
+                        self.gyro_smoother.push_sample(raw);
+                    }
                     self.sensor_telemetry = Some(s);
                 }
                 SessionEvent::W30Status(w) => self.w30_status = Some(w),
@@ -784,23 +812,29 @@ impl BebirdApp {
 
         if let Some(frame) = latest_frame {
             if let Some(angle) = frame.angle_deg {
+                self.inline_angle_seen = true;
                 self.live_angle_deg = angle;
                 self.gyro_smoother.push_sample(angle);
             }
-            if let Some((writer, _)) = &mut self.avi_writer {
-                let _ = writer.write_frame(&frame.raw_jpeg);
+            if let Some((writer, _)) = &self.avi_writer {
+                writer.push_frame(frame.raw_jpeg.clone());
             }
 
-            let image =
-                ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
             match &mut self.video_tex {
-                Some(tex) => tex.set(image, TextureOptions::LINEAR),
+                Some(tex) => tex.set(frame.image, TextureOptions::LINEAR),
                 None => {
-                    self.video_tex =
-                        Some(ctx.load_texture("bebird_live_video", image, TextureOptions::LINEAR));
+                    self.video_tex = Some(ctx.load_texture(
+                        "bebird_live_video",
+                        frame.image,
+                        TextureOptions::LINEAR,
+                    ));
                 }
             }
-            self.last_frame = Some(frame);
+            self.last_frame = Some(FrameSnapshot {
+                width: frame.width,
+                height: frame.height,
+                raw_jpeg: frame.raw_jpeg,
+            });
 
             self.fps_frames += 1;
             let elapsed = self.fps_window_start.elapsed().as_secs_f32();
@@ -3868,10 +3902,26 @@ impl Drop for BebirdApp {
 impl eframe::App for BebirdApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         #[cfg(target_os = "android")]
-        if let Some(android) = &self.android
-            && let Ok(kept) = android.safe_area_pixels()
-        {
-            raw_input.safe_area_insets = Some(egui::SafeAreaInsets(kept / ctx.pixels_per_point()));
+        if let Some(android) = &self.android {
+            let ppp = ctx.pixels_per_point();
+            #[allow(clippy::cast_possible_truncation)]
+            let screen_key = raw_input.screen_rect.map_or([0, 0], |r| {
+                [
+                    (r.width() * ppp).round() as i32,
+                    (r.height() * ppp).round() as i32,
+                ]
+            });
+            let needs_refresh = match self.cached_safe_area {
+                Some((key, _, at)) => key != screen_key || at.elapsed() >= Duration::from_secs(2),
+                None => true,
+            };
+            if needs_refresh && let Ok(kept) = android.safe_area_pixels() {
+                let insets = egui::SafeAreaInsets(kept / ppp);
+                self.cached_safe_area = Some((screen_key, insets, Instant::now()));
+            }
+            if let Some((_, insets, _)) = self.cached_safe_area {
+                raw_input.safe_area_insets = Some(insets);
+            }
         }
         #[cfg(not(target_os = "android"))]
         let _ = (ctx, raw_input);
@@ -3916,8 +3966,10 @@ impl eframe::App for BebirdApp {
 
         if visual_anim {
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.session.is_some() || wifi_pending || self.toast.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if wifi_pending || self.toast.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.avi_writer.is_some() || (live_streaming && self.hud_visible) {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         let full_rect = ui.max_rect();

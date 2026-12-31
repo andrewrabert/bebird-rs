@@ -529,6 +529,25 @@ impl HfControlClient {
             .to_string())
     }
 
+    /// `66 3A`: Queries battery status/voltage (`i32 BE`) with a single short timeout
+    /// (suitable for periodic heartbeat polling without stalling queued control commands).
+    pub fn get_battery_once(
+        &self,
+        info: Option<&BoardInfo>,
+        timeout: Duration,
+    ) -> Result<BatteryStatus> {
+        let resp = self.send_recv_one(&cmd::GET_BATTERY_VOLTAGE, timeout)?;
+        if resp.len() >= 4 {
+            let raw = i32::from_be_bytes([resp[0], resp[1], resp[2], resp[3]]);
+            Ok(decode_hf_battery(raw, info))
+        } else {
+            Err(Error::InvalidResponse(format!(
+                "short battery response: {} bytes ({resp:02X?})",
+                resp.len()
+            )))
+        }
+    }
+
     /// `66 3A`: Queries battery status/voltage (`i32 BE`) with a `1500 ms` timeout and one
     /// retry after `500 ms` sleep (mirroring `BebirdTube.probeBatteryAtDeviceAp` and
     /// `ConnectAndScanEntity`'s retry loop). On retry, falls back to wildcard `0.0.0.0:0`.
@@ -541,20 +560,9 @@ impl HfControlClient {
                     self.rebind_wildcard(Duration::from_millis(1500));
                 }
             }
-            match self.send_recv_one(&cmd::GET_BATTERY_VOLTAGE, Duration::from_millis(1500)) {
-                Ok(resp) if resp.len() >= 4 => {
-                    let raw = i32::from_be_bytes([resp[0], resp[1], resp[2], resp[3]]);
-                    return Ok(decode_hf_battery(raw, info));
-                }
-                Ok(resp) => {
-                    last_err = Error::InvalidResponse(format!(
-                        "short battery response: {} bytes ({resp:02X?})",
-                        resp.len()
-                    ));
-                }
-                Err(err) => {
-                    last_err = err;
-                }
+            match self.get_battery_once(info, Duration::from_millis(1500)) {
+                Ok(batt) => return Ok(batt),
+                Err(err) => last_err = err,
             }
         }
         Err(last_err)
@@ -722,17 +730,50 @@ impl HfControlClient {
     }
 }
 
-/// Stateful reassembler for HF UDP `58080` 4-byte-header JPEG chunk streams.
-pub struct HfFrameAssembler {
-    float_angle: bool,
+struct HfFrameSlot {
     frame_buf: Vec<u8>,
     frame_id: Option<u8>,
-    first_chunk_len: usize,
+    chunk_stride: usize,
     total_packets: Option<usize>,
     frame_len: usize,
     angle_deg: Option<f32>,
     received: [bool; 256],
     received_count: usize,
+}
+
+impl HfFrameSlot {
+    fn new() -> Self {
+        Self {
+            frame_buf: vec![0u8; HF_FRAME_MAX_LEN],
+            frame_id: None,
+            chunk_stride: 0,
+            total_packets: None,
+            frame_len: 0,
+            angle_deg: None,
+            received: [false; 256],
+            received_count: 0,
+        }
+    }
+
+    fn reset(&mut self, frame_id: u8, chunk_stride: usize) {
+        self.frame_id = Some(frame_id);
+        self.chunk_stride = chunk_stride;
+        self.total_packets = None;
+        self.frame_len = 0;
+        self.angle_deg = None;
+        self.received.fill(false);
+        self.received_count = 0;
+    }
+}
+
+/// Double-buffered stateful reassembler for HF UDP `58080` 4-byte-header JPEG chunk streams.
+/// Maintains 2 frame slots by `frame_id` so packets reordered across adjacent frame boundaries
+/// (or when chunk 2 arrives slightly before chunk 1) do not drop whole frames.
+pub struct HfFrameAssembler {
+    float_angle: bool,
+    slots: [HfFrameSlot; 2],
+    next_slot: usize,
+    last_chunk_stride: usize,
     seq_counter: u32,
 }
 
@@ -741,30 +782,15 @@ impl HfFrameAssembler {
     pub fn new(float_angle: bool) -> Self {
         Self {
             float_angle,
-            frame_buf: vec![0u8; HF_FRAME_MAX_LEN],
-            frame_id: None,
-            first_chunk_len: 0,
-            total_packets: None,
-            frame_len: 0,
-            angle_deg: None,
-            received: [false; 256],
-            received_count: 0,
+            slots: [HfFrameSlot::new(), HfFrameSlot::new()],
+            next_slot: 0,
+            last_chunk_stride: 0,
             seq_counter: 0,
         }
     }
 
     pub fn set_float_angle(&mut self, float_angle: bool) {
         self.float_angle = float_angle;
-    }
-
-    fn reset_frame(&mut self, frame_id: u8, first_chunk_len: usize) {
-        self.frame_id = Some(frame_id);
-        self.first_chunk_len = first_chunk_len;
-        self.total_packets = None;
-        self.frame_len = 0;
-        self.angle_deg = None;
-        self.received.fill(false);
-        self.received_count = 0;
     }
 
     /// Feeds one UDP datagram from port `58080`. Returns `Some(VideoFrame)` once all chunks arrive.
@@ -783,54 +809,76 @@ impl HfFrameAssembler {
             return None;
         }
 
-        if pkt_idx == 1 {
-            self.reset_frame(fid, chunk_len);
-        } else if self.frame_id != Some(fid) || self.first_chunk_len == 0 {
+        let slot_idx = if let Some(idx) = self.slots.iter().position(|s| s.frame_id == Some(fid)) {
+            if pkt_idx == 1 && self.slots[idx].chunk_stride != chunk_len {
+                self.slots[idx].reset(fid, chunk_len);
+                self.last_chunk_stride = chunk_len;
+            }
+            idx
+        } else {
+            let stride = if pkt_idx == 1 || end_or_hi == 0 {
+                chunk_len
+            } else if self.last_chunk_stride > 0 {
+                self.last_chunk_stride
+            } else {
+                return None;
+            };
+            if pkt_idx == 1 {
+                self.last_chunk_stride = chunk_len;
+            }
+            let idx = self.next_slot;
+            self.next_slot ^= 1;
+            self.slots[idx].reset(fid, stride);
+            idx
+        };
+
+        let slot = &mut self.slots[slot_idx];
+        if slot.chunk_stride == 0 {
             return None;
         }
 
-        let offset = (pkt_idx - 1).checked_mul(self.first_chunk_len)?;
-        if offset + chunk_len + 1 > self.frame_buf.len() {
-            self.frame_id = None;
+        let offset = (pkt_idx - 1).checked_mul(slot.chunk_stride)?;
+        if offset + chunk_len + 1 > slot.frame_buf.len() {
+            slot.frame_id = None;
             return None;
         }
 
-        self.frame_buf[offset..offset + chunk_len].copy_from_slice(chunk);
+        slot.frame_buf[offset..offset + chunk_len].copy_from_slice(chunk);
         let bit_idx = pkt_idx - 1;
-        if !self.received[bit_idx] {
-            self.received[bit_idx] = true;
-            self.received_count += 1;
+        if !slot.received[bit_idx] {
+            slot.received[bit_idx] = true;
+            slot.received_count += 1;
         }
 
         if end_or_hi > 0 {
-            self.total_packets = Some(pkt_idx);
+            slot.total_packets = Some(pkt_idx);
             let mut flen = offset + chunk_len;
             // Truncated EOI quirk: if final chunk matches first chunk length, append 0xD9
-            if chunk_len == self.first_chunk_len && flen < self.frame_buf.len() {
-                self.frame_buf[flen] = 0xD9;
+            if chunk_len == slot.chunk_stride && flen < slot.frame_buf.len() {
+                slot.frame_buf[flen] = 0xD9;
                 flen += 1;
             }
-            self.frame_len = flen;
-            self.angle_deg = Some(decode_hf_inline_angle(
+            slot.frame_len = flen;
+            slot.angle_deg = Some(decode_hf_inline_angle(
                 end_or_hi,
                 angle_lo,
                 self.float_angle,
             ));
         }
 
-        let total = self.total_packets?;
-        if self.received_count < total || !self.received[..total].iter().all(|&b| b) {
+        let total = slot.total_packets?;
+        if slot.received_count < total || !slot.received[..total].iter().all(|&b| b) {
             return None;
         }
 
-        let raw_slice = &self.frame_buf[..self.frame_len];
+        let raw_slice = &slot.frame_buf[..slot.frame_len];
         let soi = find_marker(raw_slice, JPEG_SOI)?;
         let eoi_rel = rfind_marker(&raw_slice[soi..], JPEG_EOI)?;
         let jpeg = raw_slice[soi..=(soi + eoi_rel + 1)].to_vec();
 
         self.seq_counter = self.seq_counter.wrapping_add(1);
-        let angle = self.angle_deg;
-        self.frame_id = None;
+        let angle = slot.angle_deg;
+        slot.frame_id = None;
 
         Some(VideoFrame {
             seq: self.seq_counter,
@@ -898,25 +946,21 @@ pub fn run_udp_video_loop(
 
                     if check_bk7252n_shift && !yuv_recovered && yuv_checked_frames < 2 {
                         yuv_checked_frames += 1;
-                        if let Ok(img) = image::load_from_memory_with_format(
-                            &frame.data,
-                            image::ImageFormat::Jpeg,
-                        ) {
-                            let rgb = img.to_rgb8();
-                            if detect_yuv_byte_shift(
-                                rgb.as_raw(),
-                                rgb.width() as usize,
-                                rgb.height() as usize,
-                            ) {
-                                yuv_recovered = true;
-                                log::warn!(
-                                    "BK7252N YUV byte-shift detected; restarting HF video stream"
-                                );
-                                let _ = sock.send_to(&cmd::STOP_VIDEO, target);
-                                std::thread::sleep(Duration::from_millis(50));
-                                let _ = sock.send_to(&cmd::START_VIDEO, target);
-                                continue;
-                            }
+                        let mut dec = zune_jpeg::JpegDecoder::new(
+                            zune_jpeg::zune_core::bytestream::ZCursor::new(&frame.data),
+                        );
+                        if let Ok(rgb) = dec.decode()
+                            && let Some((w, h)) = dec.output_dimensions()
+                            && detect_yuv_byte_shift(&rgb, w, h)
+                        {
+                            yuv_recovered = true;
+                            log::warn!(
+                                "BK7252N YUV byte-shift detected; restarting HF video stream"
+                            );
+                            let _ = sock.send_to(&cmd::STOP_VIDEO, target);
+                            std::thread::sleep(Duration::from_millis(50));
+                            let _ = sock.send_to(&cmd::START_VIDEO, target);
+                            continue;
                         }
                     }
 
@@ -1012,6 +1056,7 @@ pub fn run_raw_mjpeg_stream_loop(
             std::thread::sleep(Duration::from_millis(500));
             continue;
         };
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
 
         if is_http {
@@ -1106,6 +1151,31 @@ mod tests {
             vec![0xFF, 0xD8, 0x01, 0x02, 0x03, 0x04, 0x05, 0xFF, 0xD9]
         );
         assert!((frame.angle_deg.unwrap() - 9.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn hf_assembler_survives_interleaved_adjacent_frames() {
+        let mut asm = HfFrameAssembler::new(false);
+        // Frame 1 chunk 1
+        let f1_p1 = [1u8, 0, 1, 0, 0xFF, 0xD8, 0x11, 0x22];
+        // Frame 2 chunk 1 arrives before frame 1 chunk 2 finishes!
+        let f2_p1 = [2u8, 0, 1, 0, 0xFF, 0xD8, 0xAA, 0xBB];
+        // Frame 1 chunk 2 (final, shorter than chunk 1 so no EOI patch)
+        let f1_p2 = [1u8, 1, 2, 45, 0xFF, 0xD9];
+        // Frame 2 chunk 2 (final)
+        let f2_p2 = [2u8, 1, 2, 90, 0xFF, 0xD9];
+
+        assert!(asm.push_packet(&f1_p1).is_none());
+        assert!(asm.push_packet(&f2_p1).is_none());
+        let f1 = asm
+            .push_packet(&f1_p2)
+            .expect("frame 1 completes despite interleaved frame 2");
+        assert_eq!(f1.data, vec![0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9]);
+        assert!((f1.angle_deg.unwrap() - 45.0).abs() < 0.01);
+
+        let f2 = asm.push_packet(&f2_p2).expect("frame 2 also completes");
+        assert_eq!(f2.data, vec![0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9]);
+        assert!((f2.angle_deg.unwrap() - 90.0).abs() < 0.01);
     }
 
     #[test]

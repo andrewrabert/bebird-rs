@@ -10,7 +10,7 @@ use crate::protocol::{
     BatteryState, BatteryStatus, BoardInfo, JPEG_EOI, JPEG_SOI, RemoteKeyEvent, ToothCleanLeds,
     TweezerState, VideoCodec, VideoFrame, battery_percent_from_mv,
 };
-use socket2::Socket;
+use socket2::{Domain, Protocol, Socket, Type};
 use std::f64::consts::PI;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
@@ -756,6 +756,7 @@ pub fn run_tcp_video_loop(
             std::thread::sleep(Duration::from_millis(500));
             continue;
         };
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
         let sock = Socket::from(stream);
         let _ = sock.set_recv_buffer_size(0x19000);
@@ -1037,10 +1038,17 @@ pub fn run_udp_video_loop(
     let mut on_frame = on_frame;
     let bind_ip = local_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
     let target = SocketAddrV4::new(device_ip, port);
-    let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(bind_ip, 0)) else {
+    let Ok(sock2) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
         return;
     };
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = sock2.set_recv_buffer_size(512 * 1024);
+    #[cfg(not(target_os = "windows"))]
+    let _ = sock2.set_tos_v4(0x10); // IPTOS_LOWDELAY
+    let _ = sock2.set_read_timeout(Some(Duration::from_millis(200)));
+    if sock2.bind(&SocketAddrV4::new(bind_ip, 0).into()).is_err() {
+        return;
+    }
+    let sock = UdpSocket::from(sock2);
 
     let start_pkt = build_udp_stream_ctrl_packet(cmd::VIDEO_UDP_START);
     let stop_pkt = build_udp_stream_ctrl_packet(cmd::VIDEO_UDP_STOP);

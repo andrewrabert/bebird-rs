@@ -29,6 +29,9 @@ pub enum Error {
     #[error("image decode/encode error: {0}")]
     Image(#[from] image::ImageError),
 
+    #[error("JPEG decode error: {0}")]
+    Jpeg(String),
+
     #[error("command not supported by {0} protocol family")]
     Unsupported(&'static str),
 
