@@ -1,30 +1,29 @@
 //! Color palette, elevation surfaces, typography helpers, and `egui` theme setup
-//! inspired by the cool slate-navy, brushed titanium, and optical cyan aesthetic
-//! of `assets/icon.svg`.
+//! with pure neutral dark/light grays and optical cyan accents.
 
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, Shadow, Stroke, TextStyle};
 
 // ── Core Canvas & Surface Elevation ──────────────────────────────────────────
 
-/// Deep obsidian-slate app background.
-pub const BG_BASE: Color32 = Color32::from_rgb(10, 14, 20);
+/// Deep neutral dark app background.
+pub const BG_BASE: Color32 = Color32::from_gray(14);
 /// Pure dark optical viewport backdrop behind the live camera feed.
-pub const VIEWPORT_BG: Color32 = Color32::from_rgb(5, 7, 11);
+pub const VIEWPORT_BG: Color32 = Color32::from_gray(7);
 /// Anchored bar / non-floating header & footer surface.
-pub const SURFACE_BAR: Color32 = Color32::from_rgb(15, 20, 28);
+pub const SURFACE_BAR: Color32 = Color32::from_gray(20);
 /// Primary card surface on Connect / Gallery tabs.
-pub const SURFACE_CARD: Color32 = Color32::from_rgb(19, 26, 36);
+pub const SURFACE_CARD: Color32 = Color32::from_gray(26);
 /// Elevated sub-card / input field / button resting surface.
-pub const SURFACE_ELEVATED: Color32 = Color32::from_rgb(26, 35, 48);
+pub const SURFACE_ELEVATED: Color32 = Color32::from_gray(34);
 /// Hover surface for interactive items.
-pub const SURFACE_HOVER: Color32 = Color32::from_rgb(35, 47, 64);
+pub const SURFACE_HOVER: Color32 = Color32::from_gray(46);
 /// Pressed / active dark surface.
-pub const SURFACE_ACTIVE: Color32 = Color32::from_rgb(43, 58, 78);
+pub const SURFACE_ACTIVE: Color32 = Color32::from_gray(56);
 
 // ── Translucent Frosted HUD Surfaces ─────────────────────────────────────────
 
 /// Floating HUD glass backdrop (unpremultiplied alpha helper applied at draw time).
-pub const HUD_GLASS_RGB: (u8, u8, u8) = (14, 20, 29);
+pub const HUD_GLASS_RGB: (u8, u8, u8) = (20, 20, 20);
 pub const HUD_GLASS_ALPHA: u8 = 224;
 /// Floating sheet (Controls drawer) glass backdrop.
 pub const SHEET_GLASS_ALPHA: u8 = 236;
@@ -40,10 +39,10 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     )
 }
 
-/// Subtle cool-slate specular border for glass panels.
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 50, 66);
-pub const BORDER_GLASS: Color32 = rgba(136, 180, 212, 46);
-pub const BORDER_HIGHLIGHT: Color32 = rgba(165, 224, 245, 75);
+/// Subtle neutral specular borders for cards and frosted glass panels.
+pub const BORDER_SUBTLE: Color32 = Color32::from_gray(48);
+pub const BORDER_GLASS: Color32 = rgba(180, 180, 180, 46);
+pub const BORDER_HIGHLIGHT: Color32 = rgba(214, 214, 214, 75);
 
 // ── Brand & Semantic Accents ─────────────────────────────────────────────────
 
@@ -72,10 +71,10 @@ pub const DANGER_BORDER: Color32 = rgba(244, 88, 96, 115);
 
 // ── Typography Colors ────────────────────────────────────────────────────────
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(154, 171, 191);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(100, 118, 140);
-pub const TEXT_ON_ACCENT: Color32 = Color32::from_rgb(8, 16, 24);
+pub const TEXT_PRIMARY: Color32 = Color32::from_gray(245);
+pub const TEXT_SECONDARY: Color32 = Color32::from_gray(169);
+pub const TEXT_MUTED: Color32 = Color32::from_gray(116);
+pub const TEXT_ON_ACCENT: Color32 = Color32::from_gray(15);
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -94,7 +93,7 @@ pub fn scale_alpha(color: Color32, opacity: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
 }
 
-/// Frosted floating HUD panel frame with subtle elevation shadow and cool rim stroke.
+/// Frosted floating HUD panel frame with subtle elevation shadow and neutral rim stroke.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn hud_glass_frame(opacity: f32, radius: u8, margin: Margin) -> Frame {
     let fill_a = (f32::from(HUD_GLASS_ALPHA) * opacity.clamp(0.0, 1.0)).round() as u8;
@@ -150,7 +149,7 @@ pub fn card_frame(margin: Margin) -> Frame {
 pub fn item_card_frame(highlighted: bool) -> Frame {
     Frame::new()
         .fill(if highlighted {
-            Color32::from_rgb(20, 32, 44)
+            Color32::from_gray(38)
         } else {
             SURFACE_ELEVATED
         })
@@ -172,7 +171,7 @@ pub fn configure_theme(ctx: &egui::Context) {
     visuals.dark_mode = true;
     visuals.panel_fill = BG_BASE;
     visuals.window_fill = SURFACE_CARD;
-    visuals.extreme_bg_color = Color32::from_rgb(13, 18, 26);
+    visuals.extreme_bg_color = Color32::from_gray(18);
     visuals.faint_bg_color = SURFACE_ELEVATED;
 
     visuals.override_text_color = Some(TEXT_PRIMARY);
@@ -250,4 +249,53 @@ pub fn configure_theme(ctx: &egui::Context) {
             .text_styles
             .insert(TextStyle::Monospace, egui::FontId::monospace(12.0));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_neutral(name: &str, color: Color32) {
+        assert!(
+            color.r() == color.g() && color.g() == color.b(),
+            "{name} is not pure neutral: rgb=({}, {}, {})",
+            color.r(),
+            color.g(),
+            color.b()
+        );
+    }
+
+    #[test]
+    fn light_and_dark_theme_colors_are_pure_neutral() {
+        for (name, color) in [
+            ("BG_BASE", BG_BASE),
+            ("VIEWPORT_BG", VIEWPORT_BG),
+            ("SURFACE_BAR", SURFACE_BAR),
+            ("SURFACE_CARD", SURFACE_CARD),
+            ("SURFACE_ELEVATED", SURFACE_ELEVATED),
+            ("SURFACE_HOVER", SURFACE_HOVER),
+            ("SURFACE_ACTIVE", SURFACE_ACTIVE),
+            ("BORDER_SUBTLE", BORDER_SUBTLE),
+            ("BORDER_GLASS", BORDER_GLASS),
+            ("BORDER_HIGHLIGHT", BORDER_HIGHLIGHT),
+            ("TEXT_PRIMARY", TEXT_PRIMARY),
+            ("TEXT_SECONDARY", TEXT_SECONDARY),
+            ("TEXT_MUTED", TEXT_MUTED),
+            ("TEXT_ON_ACCENT", TEXT_ON_ACCENT),
+        ] {
+            assert_neutral(name, color);
+        }
+        assert_eq!(HUD_GLASS_RGB.0, HUD_GLASS_RGB.1);
+        assert_eq!(HUD_GLASS_RGB.1, HUD_GLASS_RGB.2);
+        assert_neutral("item_card_frame(false)", item_card_frame(false).fill);
+        assert_neutral("item_card_frame(true)", item_card_frame(true).fill);
+
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        let visuals = ctx.style_of(egui::Theme::Dark).visuals.clone();
+        assert_neutral("panel_fill", visuals.panel_fill);
+        assert_neutral("window_fill", visuals.window_fill);
+        assert_neutral("extreme_bg_color", visuals.extreme_bg_color);
+        assert_neutral("faint_bg_color", visuals.faint_bg_color);
+    }
 }

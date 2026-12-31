@@ -221,7 +221,7 @@ pub fn pill_chip(
             )
         } else {
             (
-                Color32::from_rgba_unmultiplied(30, 40, 54, 175),
+                Color32::from_rgba_unmultiplied(39, 39, 39, 175),
                 theme::BORDER_GLASS,
                 theme::TEXT_SECONDARY,
             )
@@ -294,7 +294,7 @@ pub fn icon_button(
         } else {
             (
                 if tone == Tone::Neutral {
-                    Color32::from_rgba_unmultiplied(30, 40, 54, 180)
+                    Color32::from_rgba_unmultiplied(39, 39, 39, 180)
                 } else {
                     tone.soft_fill()
                 },
@@ -355,7 +355,7 @@ pub fn shutter_button(ui: &mut Ui, diameter: f32, opacity: f32) -> Response {
                     if resp.hovered() {
                         theme::ACCENT_BRIGHT
                     } else {
-                        Color32::from_rgb(220, 232, 242)
+                        Color32::from_gray(230)
                     },
                     opacity,
                 ),
@@ -365,7 +365,7 @@ pub fn shutter_button(ui: &mut Ui, diameter: f32, opacity: f32) -> Response {
         ui.painter().circle_filled(
             c,
             r - 3.2,
-            theme::scale_alpha(Color32::from_rgba_unmultiplied(12, 18, 26, 175), opacity),
+            theme::scale_alpha(Color32::from_rgba_unmultiplied(17, 17, 17, 175), opacity),
         );
         // Crisp white shutter disc
         ui.painter().circle_filled(
@@ -375,7 +375,7 @@ pub fn shutter_button(ui: &mut Ui, diameter: f32, opacity: f32) -> Response {
                 if pressed {
                     theme::ACCENT_BRIGHT
                 } else {
-                    Color32::from_rgb(245, 250, 255)
+                    Color32::from_gray(250)
                 },
                 opacity,
             ),
@@ -409,7 +409,7 @@ pub fn record_button(ui: &mut Ui, recording: bool, diameter: f32, opacity: f32) 
         } else if resp.hovered() {
             Color32::from_rgb(248, 160, 165)
         } else {
-            Color32::from_rgb(165, 180, 198)
+            Color32::from_gray(178)
         };
         ui.painter().circle_stroke(
             c,
@@ -419,7 +419,7 @@ pub fn record_button(ui: &mut Ui, recording: bool, diameter: f32, opacity: f32) 
         ui.painter().circle_filled(
             c,
             r - 3.0,
-            theme::scale_alpha(Color32::from_rgba_unmultiplied(12, 18, 26, 175), opacity),
+            theme::scale_alpha(Color32::from_rgba_unmultiplied(17, 17, 17, 175), opacity),
         );
 
         let pressed = resp.is_pointer_button_down_on();
@@ -498,7 +498,7 @@ pub fn segmented_control<T: Copy + PartialEq>(
     ui.painter().rect(
         outer,
         CornerRadius::same(10),
-        theme::scale_alpha(Color32::from_rgba_unmultiplied(15, 21, 30, 210), opacity),
+        theme::scale_alpha(Color32::from_rgba_unmultiplied(20, 20, 20, 210), opacity),
         Stroke::new(1.0, theme::scale_alpha(theme::BORDER_SUBTLE, opacity)),
         StrokeKind::Inside,
     );
@@ -669,7 +669,7 @@ pub fn precision_slider(
         ui.painter().rect_filled(
             track_rect,
             CornerRadius::same(3),
-            theme::scale_alpha(Color32::from_rgb(36, 48, 64), opacity),
+            theme::scale_alpha(Color32::from_gray(47), opacity),
         );
 
         // Filled luminous track
@@ -710,7 +710,7 @@ pub fn precision_slider(
         let badge_fill = if reset_tooltip.is_some() && badge_resp.hovered() {
             theme::ACCENT_SOFT
         } else {
-            Color32::from_rgba_unmultiplied(24, 33, 46, 200)
+            Color32::from_rgba_unmultiplied(32, 32, 32, 200)
         };
         let badge_stroke = if reset_tooltip.is_some() && badge_resp.hovered() {
             theme::ACCENT_BORDER
@@ -1006,7 +1006,7 @@ pub fn paint_toast(
     painter.rect(
         rect,
         CornerRadius::same(17),
-        theme::scale_alpha(Color32::from_rgba_unmultiplied(14, 21, 31, 238), opacity),
+        theme::scale_alpha(Color32::from_rgba_unmultiplied(20, 20, 20, 238), opacity),
         Stroke::new(1.0, theme::scale_alpha(theme::ACCENT_BORDER, opacity)),
         StrokeKind::Inside,
     );

@@ -1224,7 +1224,7 @@ impl BebirdApp {
                 ui.painter().rect_filled(
                     vp_rect,
                     0.0,
-                    Color32::from_rgba_unmultiplied(230, 248, 255, alpha),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
                 );
             }
         } else if self.session.is_some() {
@@ -1244,7 +1244,12 @@ impl BebirdApp {
             ui.painter().rect(
                 pill,
                 CornerRadius::same(14),
-                Color32::from_rgba_unmultiplied(14, 20, 29, 215),
+                Color32::from_rgba_unmultiplied(
+                    theme::HUD_GLASS_RGB.0,
+                    theme::HUD_GLASS_RGB.1,
+                    theme::HUD_GLASS_RGB.2,
+                    215,
+                ),
                 Stroke::new(1.0, theme::DANGER_BORDER),
                 StrokeKind::Inside,
             );
@@ -1509,7 +1514,7 @@ impl BebirdApp {
                 ui.add_space(10.0);
                 // Compact dark diagnostic trace
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(9, 13, 20))
+                    .fill(Color32::from_gray(13))
                     .corner_radius(CornerRadius::same(10))
                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                     .inner_margin(Margin::symmetric(10, 8))
@@ -2576,7 +2581,7 @@ impl BebirdApp {
                         #[cfg(target_os = "android")]
                         if self.android.is_some() {
                             egui::Frame::new()
-                                .fill(Color32::from_rgb(16, 29, 34))
+                                .fill(theme::SURFACE_CARD)
                                 .corner_radius(CornerRadius::same(14))
                                 .stroke(Stroke::new(1.0, theme::SUCCESS_BORDER))
                                 .inner_margin(Margin::symmetric(14, 12))
@@ -3279,7 +3284,7 @@ impl BebirdApp {
                                 });
                                 ui.add_space(6.0);
                                 egui::Frame::new()
-                                    .fill(Color32::from_rgb(9, 13, 20))
+                                    .fill(Color32::from_gray(13))
                                     .corner_radius(CornerRadius::same(10))
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .inner_margin(Margin::symmetric(10, 8))
@@ -3518,7 +3523,7 @@ impl BebirdApp {
                                                 ui.painter().rect_filled(
                                                     media_rect,
                                                     CornerRadius::same(9),
-                                                    Color32::from_rgb(9, 13, 20),
+                                                    Color32::from_gray(13),
                                                 );
 
                                                 match item.kind {
@@ -3590,7 +3595,7 @@ impl BebirdApp {
                                                 ui.painter().rect_filled(
                                                     pill_r,
                                                     CornerRadius::same(6),
-                                                    Color32::from_rgba_unmultiplied(10, 15, 22, 200),
+                                                    Color32::from_rgba_unmultiplied(14, 14, 14, 200),
                                                 );
                                                 ui.painter().text(
                                                     pill_r.center(),
@@ -3696,7 +3701,7 @@ impl BebirdApp {
                 ui.set_max_size(safe.size());
                 let bg_resp = ui.allocate_rect(safe, Sense::click());
                 ui.painter()
-                    .rect_filled(safe, 0.0, Color32::from_rgba_unmultiplied(6, 9, 14, 232));
+                    .rect_filled(safe, 0.0, Color32::from_rgba_unmultiplied(9, 9, 9, 232));
 
                 let modal_w = (safe.width() - 28.0).min(760.0);
                 let modal_h = (safe.height() - 36.0).min(640.0);

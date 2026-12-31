@@ -655,7 +655,7 @@ pub fn paint_otoscope_emblem(
         }
         painter.add(eframe::egui::Shape::mesh(mesh));
     } else {
-        painter.circle_filled(center, radius, Color32::from_rgb(42, 58, 74));
+        painter.circle_filled(center, radius, Color32::from_gray(56));
     }
 
     // Subtle crisp optical rim stroke
