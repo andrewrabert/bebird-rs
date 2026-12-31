@@ -4,6 +4,11 @@
 
 <h1 align="center">bebird-rs</h1>
 
+<p align="center">
+  <img src="screenshot_android.jpg" height="420" alt="bebird-rs live view on Android" />
+  <img src="screenshot_linux.jpg" height="420" alt="bebird-rs live view on Linux" />
+</p>
+
 Clean-room Rust / [`egui`](https://github.com/emilk/egui) (`eframe` + `wgpu`) wireless camera client for **Bebird** otoscopes and endoscopes, targeting **Android** and **desktop** (Linux / macOS / Windows).
 
 Implements both Bebird hardware protocol families without any vendor SDKs, cloud accounts, or telemetry:
