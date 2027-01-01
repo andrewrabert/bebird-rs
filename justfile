@@ -1,6 +1,5 @@
 set default-list := true
 set dotenv-load
-set dotenv-override
 
 default:
     @just --list
