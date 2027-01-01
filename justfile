@@ -37,10 +37,15 @@ android-build:
 android-build-release:
     cargo apk build --lib --release
 
-# Build, install, and launch on a connected Android device or emulator
-android-install:
-    cargo apk build --lib
+# Build, install, and launch the debug APK on a connected Android device or emulator
+android-install: android-build
     adb install -r target/debug/apk/bebird_rs.apk
+    adb shell am force-stop io.github.andrewrabert.bebird
+    adb shell am start -n io.github.andrewrabert.bebird/android.app.NativeActivity
+
+# Build, install, and launch the release APK on a connected Android device or emulator
+android-install-release: android-build-release
+    adb install -r target/release/apk/bebird_rs.apk
     adb shell am force-stop io.github.andrewrabert.bebird
     adb shell am start -n io.github.andrewrabert.bebird/android.app.NativeActivity
 

@@ -65,10 +65,11 @@ just lint         # cargo fmt --check && cargo clippy --all-targets -- -D warnin
 3. Build, install, and launch on a connected device:
 
    ```bash
-   just android-build          # debug APK -> target/debug/apk/bebird_rs.apk
-   just android-build-release  # release APK
-   just android-install        # build + adb install -r + launch
-   just android-logcat         # stream app logcat (handles multi-user / work-profile UIDs)
+   just android-build            # debug APK -> target/debug/apk/bebird_rs.apk
+   just android-build-release    # release APK -> target/release/apk/bebird_rs.apk
+   just android-install          # build debug + adb install -r + launch
+   just android-install-release  # build release + adb install -r + launch
+   just android-logcat           # stream app logcat (handles multi-user / work-profile UIDs)
    ```
 
 ## Troubleshooting (Android)
